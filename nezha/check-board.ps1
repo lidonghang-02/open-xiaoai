@@ -1,6 +1,8 @@
 param(
     [Parameter(Mandatory)][string]$Serial,
-    [string]$Adb = 'adb'
+    [string]$Adb = 'adb',
+    [switch]$Reliability,
+    [ValidateRange(0,10080)][int]$IdleMinutes = 0
 )
 $ErrorActionPreference = 'Stop'
 $dir = '/tmp/oh2p-' + [guid]::NewGuid().ToString('N')
@@ -40,6 +42,13 @@ echo BOARD_PASS
     $result = & $adb -s $serial shell ($script.Replace('WORKDIR',$dir).Replace("`r",''))
     $result | Tee-Object "$PSScriptRoot/board.log"
     if ($LASTEXITCODE -or !($result -match '^BOARD_PASS\s*$')) {throw 'board check incomplete'}
+    if ($Reliability -or $IdleMinutes) {
+        & $adb -s $serial push -Z "$PSScriptRoot/reliability.sh" "$dir/reliability.sh"
+        if ($LASTEXITCODE) {throw 'test fixture upload failed'}
+        $result = & $adb -s $serial shell "cd $dir && sh reliability.sh $IdleMinutes"
+        $result | Tee-Object "$PSScriptRoot/reliability-$IdleMinutes.log"
+        if ($LASTEXITCODE -or !($result -match '^RELIABILITY_PASS\s*$')) {throw 'reliability check incomplete'}
+    }
 } finally {
     & $adb -s $serial shell "rm -rf '$dir'"
 }

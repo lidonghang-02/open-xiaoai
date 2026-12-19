@@ -1,0 +1,11 @@
+#!/bin/sh /etc/rc.common
+START=98
+STOP=10
+USE_PROCD=1
+
+start_service() {
+    procd_open_instance
+    procd_set_param command /bin/sh /etc/nezha-chat-start.sh
+    procd_set_param respawn 60 15 3
+    procd_close_instance
+}

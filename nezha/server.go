@@ -18,8 +18,29 @@ import (
 	"os"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/cxjava/open-xiaoai/apps/client/services/connect"
 )
+
+// Bound the lifetime of a peer that vanished without a TCP close.
+func watchPeer(ctx context.Context, conn *websocket.Conn) {
+	ticker := time.NewTicker(25 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			c, done := context.WithTimeout(ctx, 5*time.Second)
+			err := conn.Ping(c)
+			done()
+			if err != nil {
+				conn.CloseNow()
+				return
+			}
+		}
+	}
+}
 
 func speakerCommand(command, turn, text string, timeout uint64) int {
 	resp, err := connect.GetRPC().CallRemote(command, map[string]string{"turn": turn, "text": text}, &timeout)
@@ -125,6 +146,9 @@ func servePaired(s *http.Server, l net.Listener) error {
 	return s.ServeTLS(l, "pair/server.pem", "pair/server.key")
 }
 func main() {
+	if guard("chat") {
+		return
+	}
 	setup := flag.Bool("pair", false, "create a new local pairing; refuses overwrite")
 	bind := flag.String("bind", "127.0.0.1", "board IPv4 address")
 	flag.Parse()

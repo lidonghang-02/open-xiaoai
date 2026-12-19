@@ -23,10 +23,15 @@ function overlay(file,edits){
  fs.writeFileSync(dst,body);Replace[src]=dst
 }
 Replace[path.join(chat,'main.go')]=path.join(root,'server.go')
+Replace[path.join(chat,'nezha_guard.go')]=path.join(root,'guard.go')
 overlay('server.go',[
  [/admin := newAdminServer\(app\)[\s\S]*?mux.HandleFunc\("\/",/,`mux.HandleFunc("/",`],
  ['if !authorizeAppRequest(app, w, r) {','if r.URL.Path != "/" || r.Method != "GET" { http.NotFound(w,r); return }; if !authorizeAppRequest(app, w, r) {'],
  ['InsecureSkipVerify: true','InsecureSkipVerify: false'],
+ ['handleConnection(conn, r, app)',`ctx, cancel := context.WithCancel(r.Context())
+  defer cancel()
+  go watchPeer(ctx,conn)
+  handleConnection(conn, r, app)`],
  ['return server.Serve(listener)','return servePaired(server,listener)']
 ])
 overlay('speaker.go',[
@@ -44,7 +49,7 @@ overlay('engine.go',[
 ])
 const overlayFile=path.join(tmp,'overlay.json')
 fs.writeFileSync(overlayFile,JSON.stringify({Replace}))
-const client=['client.go','check.go','tail.go'].map(name=>path.join(root,name))
+const client=['client.go','check.go','tail.go','guard.go'].map(name=>path.join(root,name))
 const build=(file,arch,source)=>run(['build','-trimpath','-buildvcs=false','-mod=readonly','-ldflags=-s -w','-o',path.join(out,file),...source],chat,{GOOS:'linux',GOARCH:arch,...(arch==='arm'?{GOARM:'7'}:{GORISCV64:'rva20u64'})})
 build('oh2p-client','arm',client)
 build('test-client','riscv64',client)

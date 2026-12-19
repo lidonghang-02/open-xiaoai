@@ -13,6 +13,8 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -59,21 +61,24 @@ func parse(line string) string {
 	return normalize(v.Payload.Results[0].Text)
 }
 
-// The only executable is the local firmware TTS helper. Text is a single argument.
-func speak(ctx context.Context, text string) int {
+// The helper path is fixed locally, never supplied over the network.
+func speak(ctx context.Context, helper, text string) int {
 	if text == "" || len(text) > 4096 || strings.ContainsRune(text, 0) {
 		return 2
 	}
-	cmd := exec.CommandContext(ctx, "/usr/sbin/tts_play.sh", text)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd := exec.CommandContext(ctx, helper, text)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	if cmd.Run() != nil {
+		if ctx.Err() == context.Canceled {
+			return 3
+		}
 		return 1
 	}
 	return 0
 }
-func session(address string, config *tls.Config, check bool) error {
-	ctx, cancel := context.WithCancel(context.Background())
+func session(parent context.Context, address string, config *tls.Config, check, lab bool) error {
+	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	if check {
 		var stop context.CancelFunc
@@ -115,6 +120,11 @@ func session(address string, config *tls.Config, check bool) error {
 		}
 	}()
 	path := monitor.InstructionFilePath
+	helper := "/usr/sbin/tts_play.sh"
+	if lab {
+		path = "lab-instruction.log"
+		helper = "./lab-tts"
+	}
 	var sample *os.File
 	if check {
 		sample, e = os.CreateTemp(".", "sample-*")
@@ -141,6 +151,7 @@ func session(address string, config *tls.Config, check bool) error {
 		write(connect.AppMessage{Event: &event})
 	})
 	defer stopMonitor()
+	fmt.Println("LISTENING")
 	reply := func(id string, code int) {
 		b, _ := json.Marshal(map[string]int{"exit_code": code})
 		resp := connect.DataResponse(b)
@@ -203,7 +214,7 @@ func session(address string, config *tls.Config, check bool) error {
 			finished = make(chan struct{})
 			go func(id, s string, done chan struct{}) {
 				defer end()
-				code := speak(c, s)
+				code := speak(c, helper, s)
 				close(done)
 				reply(id, code)
 			}(r.ID, data.Text, finished)
@@ -214,8 +225,15 @@ func session(address string, config *tls.Config, check bool) error {
 	}
 }
 func main() {
+	if guard("speaker") {
+		return
+	}
 	host := flag.String("host", "", "board IPv4")
 	check := flag.Bool("check", false, "simulate ASR and TTS without accessing audio")
+	var lab bool
+	if runtime.GOARCH == "riscv64" {
+		flag.BoolVar(&lab, "lab", false, "board-only loopback fixtures")
+	}
 	flag.Parse()
 	ip := net.ParseIP(*host)
 	if ip == nil || ip.To4() == nil || (!ip.IsLoopback() && !ip.IsPrivate()) {
@@ -230,17 +248,36 @@ func main() {
 		log.Fatal("invalid CA")
 	}
 	cfg := &tls.Config{MinVersion: tls.VersionTLS13, ServerName: "nezha.local", RootCAs: pool, Certificates: []tls.Certificate{cert}}
+	ctx, end := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer end()
 	if *check {
-		must(session(*host, cfg, true))
+		must(session(ctx, *host, cfg, true, false))
 		return
 	}
-	if _, e := os.Stat("/usr/sbin/tts_play.sh"); e != nil {
+	if lab && !ip.IsLoopback() {
+		log.Fatal("lab mode requires loopback")
+	}
+	if _, e := os.Stat("/usr/sbin/tts_play.sh"); !lab && e != nil {
 		log.Fatal("firmware TTS helper unavailable")
 	}
-	for {
-		if err := session(*host, cfg, false); err != nil {
-			log.Println(err)
+	delay := time.Second
+	for ctx.Err() == nil {
+		start := time.Now()
+		err := session(ctx, *host, cfg, false, lab)
+		if ctx.Err() != nil {
+			return
 		}
-		time.Sleep(5 * time.Second)
+		if time.Since(start) >= time.Minute {
+			delay = time.Second
+		}
+		if err != nil {
+			log.Printf("DISCONNECTED retry=%s (%T)", delay, err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+		delay = min(15*time.Second, delay*2)
 	}
 }
