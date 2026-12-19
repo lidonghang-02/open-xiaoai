@@ -3,6 +3,7 @@
 set -eu
 umask 077
 export TMPDIR="$PWD"
+ip=${2:-127.0.0.2}
 test -f pair/ca.pem
 chat=nezha-chat/service.log
 speaker=nezha-speaker/service.log
@@ -45,7 +46,8 @@ cat >lab-tts <<'SH'
 #!/bin/sh
 case "$1" in
   *连接测试*|*语音测试成功*) echo OK >>played ;;
-  *播报测试*) echo STARTED >>played; sleep 6; echo LATE >>played ;;
+  *播报测试*) ./test-client-d1 -lab-detach & echo STARTED >>played; sleep 6; echo LATE >>played ;;
+  *暂时离线*) echo OFFLINE >>played ;;
   *) exit 1 ;;
 esac
 SH
@@ -54,18 +56,39 @@ chmod 700 lab-tts
 : >played
 mkdir -m 700 nezha-chat
 dd if=/dev/zero of="$chat" bs=1024 count=256 2>/dev/null
-./chat-d1 -guard -bind 127.0.0.1 &
+echo "$ip" >address
+./chat-d1 -guard -bind @address &
 server=$!
 sleep 1
 test -s "$chat.1"
 test "$(wc -c <"$chat.1")" -le 262144
-if ./chat-d1 -guard -bind 127.0.0.1; then exit 1; fi
+if ./chat-d1 -guard -bind "$ip"; then exit 1; fi
 echo "PASS log rotation and single instance"
-./test-client-d1 -guard -host 127.0.0.1 -lab &
+./test-client-d1 -guard -host @address -lab &
 client=$!
 expect "$speaker" LISTENING 1
 answer 1
 sample connected
+if [ "${3:-0}" -gt 0 ]; then
+    initial=$(cat nezha-chat/child.pid nezha-speaker/child.pid)
+    i=0
+    while [ "$i" -lt "$3" ]; do
+        i=$((i+1))
+        if [ "$((i%2))" = 1 ]; then
+            send "问哪吒负载测试$i"
+            expect "$chat" TTS_FAILED "$(((i+1)/2))"
+        else
+            answer "$((1+i/2))"
+        fi
+        if [ "$((i%25))" = 0 ]; then sample "$i"; fi
+    done
+    test "$(cat nezha-chat/child.pid nezha-speaker/child.pid)" = "$initial"
+    test "$(count "$speaker" LISTENING)" = 1
+    sample after_load
+    echo "PASS $i alternating success and failure turns"
+    echo RELIABILITY_PASS
+    exit 0
+fi
 if [ "${1:-0}" -gt 0 ]; then
     # Leave the same connection untouched for the entire idle interval.
     initial=$(cat nezha-chat/child.pid nezha-speaker/child.pid)
@@ -85,8 +108,11 @@ if [ "${1:-0}" -gt 0 ]; then
 fi
 send "问哪吒播报测试"
 expect played STARTED 1
+test -s detached.pid
 send "停止"
 expect "$chat" TTS_SUPERSEDED 1
+test ! -e "/proc/$(cat detached.pid)"
+echo "PASS detached player cleanup"
 send "问哪吒异常测试"
 expect "$chat" TTS_FAILED 1
 echo "PASS interrupt and helper failure"
@@ -103,7 +129,13 @@ answer 2
 echo "PASS stalled peer and first answer"
 
 kill -KILL "$pid"
+sleep 1
+send "问哪吒，离线一"
+send "问哪吒，离线二"
+expect played OFFLINE 1 4
 expect "$speaker" LISTENING 3 40
+test "$(count played OFFLINE)" = 1
+echo "PASS offline notice and rate limit"
 test "$(cat nezha-chat/child.pid)" != "$pid"
 answer 3
 echo "PASS server crash recovery"
@@ -114,4 +146,49 @@ test "$(cat nezha-speaker/child.pid)" != "$pid"
 answer 4
 echo "PASS client crash recovery"
 sample recovered
+test ! -e detached.late
+sleep 3
+./chat-d1 -health | grep 'peers=1 cert=VALID'
+./test-client-d1 -health | grep 'peers=1 cert=VALID'
+echo "PASS health"
+echo 127.0.0.3 >address.new
+mv address.new address
+expect "$speaker" LISTENING 5 30
+answer 5
+echo "PASS address change"
+pid=$(cat nezha-chat/child.pid)
+kill -STOP "$pid"
+expect "$chat" WATCHDOG 1 45
+expect "$speaker" LISTENING 6 45
+test "$(cat nezha-chat/child.pid)" != "$pid"
+answer 6
+echo "PASS watchdog recovery"
+kill "$client" "$server"
+wait "$client" || true
+wait "$server" || true
+client=
+server=
+./chat-d1 -renew
+if ./chat-d1 -renew; then exit 1; fi
+mv pair pair.old
+mv pair.next pair
+./chat-d1 -bind "$ip" &
+server=$!
+sleep 1
+./test-client-d1 -host "$ip" -check
+kill "$server"
+wait "$server" || true
+server=
+echo "PASS renewed pair"
+cp chat-d1 chat-d1.previous
+export NEZHA_PREVIOUS_SHA256="$(sha256sum chat-d1.previous)"
+mv pair/server.key pair/held.key
+./chat-d1 -guard -bind "$ip" &
+server=$!
+expect "$chat" ROLLBACK 1 35
+mv pair/held.key pair/server.key
+sleep 7
+test "$(readlink /proc/$(cat nezha-chat/child.pid)/exe)" = "$PWD/chat-d1.previous"
+./test-client-d1 -host "$ip" -check
+echo "PASS verified rollback"
 echo RELIABILITY_PASS

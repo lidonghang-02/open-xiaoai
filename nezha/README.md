@@ -1,4 +1,4 @@
-# OH2P ＋ Open-XiaoAI 0.2 开发版
+# OH2P ＋ Open-XiaoAI 0.2.1 开发版
 
 新增 [守护、故障注入、待机和启动说明](RELIABILITY.md)。固定应答仍沿用 0.1.1 的分轮协议。
 

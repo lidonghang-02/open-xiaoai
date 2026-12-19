@@ -2,15 +2,22 @@ param(
     [Parameter(Mandatory)][string]$Serial,
     [string]$Adb = 'adb',
     [switch]$Reliability,
+    [switch]$CrashLoop,
+    [ValidateRange(0,10000)][int]$Turns = 0,
+    [ValidateRange(2,254)][int]$Loopback = 2,
     [ValidateRange(0,10080)][int]$IdleMinutes = 0
 )
 $ErrorActionPreference = 'Stop'
+if ($Turns -and $IdleMinutes) {throw 'Run idle and load tests separately'}
+if ($Reliability -and $Loopback -eq 3) {throw 'Loopback 3 is reserved for address migration'}
 $dir = '/tmp/oh2p-' + [guid]::NewGuid().ToString('N')
 & $adb -s $serial shell "umask 077; mkdir $dir"
 if ($LASTEXITCODE) { throw 'board unavailable' }
 try {
     & $adb -s $serial push -Z "$PSScriptRoot/dist/chat-d1" "$PSScriptRoot/dist/test-client-d1" "$dir/"
     if ($LASTEXITCODE) { throw 'upload failed' }
+    & $adb -s $serial push -Z "$PSScriptRoot/nezha-chat-start.sh" "$dir/start.sh"
+    if ($LASTEXITCODE) {throw 'launcher upload failed'}
     $script = @'
 set -e
 umask 077
@@ -20,10 +27,25 @@ uname -m
 date
 sha256sum chat-d1 test-client-d1
 ./chat-d1 -pair
+./test-client-d1 -lab-recovery
+sh -n start.sh
+# Only replace mount/network inputs and final exec in this isolated fixture.
+sed -e 's|/proc/mounts|mounts|' -e 's|cd /mnt/nezha/assistant|cd .|' -e 's|/etc/nezha-chat|./nezha-chat|g' -e 's|exec ./chat-d1|echo RUN chat-d1|' start.sh > fixture.sh
+echo 'card /mnt/nezha ext4 rw 0 0' >mounts
+sha256sum chat-d1 >nezha-chat.sha256
+sh fixture.sh | grep '^RUN chat-d1 -guard -bind auto$'
+ln chat-d1 chat-d1.previous
+sha256sum chat-d1.previous >nezha-chat.previous.sha256
+echo bad >nezha-chat.sha256
+sh fixture.sh 2>&1 | grep '^RUN chat-d1.previous -guard -bind auto$'
+echo bad >nezha-chat.previous.sha256
+if sh fixture.sh 2>&1 | grep -q '^RUN'; then exit 1; fi
+rm chat-d1.previous
+echo 'PASS startup selection and invalid manifest rejection'
 mkdir other
 (cd other && ../chat-d1 -pair)
 cp pair/ca.pem other/pair/ca.pem
-./chat-d1 >status 2>&1 &
+./chat-d1 -bind 127.0.0.1 >status 2>&1 &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || true; cat status' EXIT
 sleep 1
@@ -39,14 +61,49 @@ test "$(grep -c '^STOP_FAILED$' status)" = 2
 test "$(grep -c '^TTS_SUPERSEDED$' status)" = 2
 echo BOARD_PASS
 '@
-    $result = & $adb -s $serial shell ($script.Replace('WORKDIR',$dir).Replace("`r",''))
+    $result = & $adb -s $serial shell ($script.Replace('WORKDIR',$dir).Replace('127.0.0.1',"127.0.0.$Loopback").Replace("`r",''))
     $result | Tee-Object "$PSScriptRoot/board.log"
     if ($LASTEXITCODE -or !($result -match '^BOARD_PASS\s*$')) {throw 'board check incomplete'}
-    if ($Reliability -or $IdleMinutes) {
+    if ($CrashLoop) {
+        $crash = @'
+set -eu
+cd WORKDIR
+export TMPDIR="$PWD"
+umask 077
+mv pair/server.key pair/held.key
+cp chat-d1 chat-d1.previous
+export NEZHA_PREVIOUS_SHA256='invalid  chat-d1.previous'
+./chat-d1 -guard -bind LOOPBACK &
+pid=$!
+trap 'kill "$pid" 2>/dev/null || true; wait "$pid" || true' EXIT
+for delay in 5s 15s 1m0s 5m0s; do
+    n=0
+    until grep -q "^RESTART $delay$" nezha-chat/service.log 2>/dev/null; do
+        n=$((n+1)); test "$n" -lt 80
+        sleep 1
+    done
+    echo "PASS backoff $delay"
+done
+if grep -q ROLLBACK nezha-chat/service.log; then exit 1; fi
+mv pair/held.key pair/server.key
+n=0
+until [ -s nezha-chat/beat ]; do
+    n=$((n+1)); test "$n" -lt 320
+    sleep 1
+done
+./test-client-d1 -host LOOPBACK -check
+echo CRASH_LOOP_PASS
+'@
+        $result = & $adb -s $serial shell ($crash.Replace('WORKDIR',$dir).Replace('LOOPBACK',"127.0.0.$Loopback").Replace("`r",''))
+        $result | Tee-Object "$PSScriptRoot/crash-loop.log"
+        if ($LASTEXITCODE -or !($result -match '^CRASH_LOOP_PASS\s*$')) {throw 'crash loop check incomplete'}
+    }
+    if ($Reliability -or $IdleMinutes -or $Turns) {
         & $adb -s $serial push -Z "$PSScriptRoot/reliability.sh" "$dir/reliability.sh"
         if ($LASTEXITCODE) {throw 'test fixture upload failed'}
-        $result = & $adb -s $serial shell "cd $dir && sh reliability.sh $IdleMinutes"
-        $result | Tee-Object "$PSScriptRoot/reliability-$IdleMinutes.log"
+        $result = & $adb -s $serial shell "cd $dir && sh reliability.sh $IdleMinutes 127.0.0.$Loopback $Turns"
+        $label = if ($Turns) {"turns-$Turns"} else {$IdleMinutes}
+        $result | Tee-Object "$PSScriptRoot/reliability-$label.log"
         if ($LASTEXITCODE -or !($result -match '^RELIABILITY_PASS\s*$')) {throw 'reliability check incomplete'}
     }
 } finally {

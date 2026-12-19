@@ -91,12 +91,12 @@ func must(err error) {
 		log.Fatal(err)
 	}
 }
-func pair() {
+func pair(dir string) {
 	now := time.Now()
 	if now.Year() < 2026 {
 		log.Fatal("synchronize board clock first")
 	}
-	must(os.Mkdir("pair", 0700))
+	must(os.Mkdir(dir, 0700))
 	caPub, caKey, e := ed25519.GenerateKey(rand.Reader)
 	must(e)
 	cert := func(serial int64) *x509.Certificate {
@@ -107,7 +107,7 @@ func pair() {
 	ca.KeyUsage |= x509.KeyUsageCertSign
 	ca.Subject.CommonName = "Nezha pairing"
 	write := func(file, kind string, b []byte) {
-		must(os.WriteFile("pair/"+file, pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: b}), 0600))
+		must(os.WriteFile(dir+"/"+file, pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: b}), 0600))
 	}
 	der, e := x509.CreateCertificate(rand.Reader, ca, ca, caPub, caKey)
 	must(e)
@@ -130,7 +130,8 @@ func pair() {
 		must(e)
 		write(name+".key", "PRIVATE KEY", raw)
 	}
-	fmt.Println("Pair created. Copy only ca.pem, speaker.pem and speaker.key to OH2P.")
+	must(validatePair(dir))
+	fmt.Println("Pair created in", dir, "Copy only ca.pem, speaker.pem and speaker.key to OH2P.")
 }
 func servePaired(s *http.Server, l net.Listener) error {
 	pool := x509.NewCertPool()
@@ -150,10 +151,15 @@ func main() {
 		return
 	}
 	setup := flag.Bool("pair", false, "create a new local pairing; refuses overwrite")
+	renew := flag.Bool("renew", false, "stage a fresh pair in pair.next")
 	bind := flag.String("bind", "127.0.0.1", "board IPv4 address")
 	flag.Parse()
 	if *setup {
-		pair()
+		pair("pair")
+		return
+	}
+	if *renew {
+		pair("pair.next")
 		return
 	}
 	ip := net.ParseIP(*bind)
@@ -161,6 +167,7 @@ func main() {
 		log.Fatal("expected LAN or loopback IPv4")
 	}
 	cfg := defaultConfig()
+	heartbeat()
 	cfg.Server = ServerConfig{Host: *bind, Port: 4399}
 	cfg.LLM = LLMConfig{BaseURL: "http://127.0.0.1:1", Model: "offline"}
 	cfg.Greeting = ""

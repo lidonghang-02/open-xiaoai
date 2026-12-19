@@ -14,7 +14,9 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -69,7 +71,11 @@ func speak(ctx context.Context, helper, text string) int {
 	cmd := exec.CommandContext(ctx, helper, text)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
-	if cmd.Run() != nil {
+	err := cmd.Run()
+	if subreaper {
+		drainPlayer(ctx)
+	}
+	if err != nil || ctx.Err() != nil {
 		if ctx.Err() == context.Canceled {
 			return 3
 		}
@@ -77,7 +83,66 @@ func speak(ctx context.Context, helper, text string) int {
 	}
 	return 0
 }
-func session(parent context.Context, address string, config *tls.Config, check, lab bool) error {
+
+// This process runs only one helper at a time. Adopt orphaned grandchildren,
+// including players that started a new session. Never target a system player.
+var subreaper bool
+
+func drainPlayer(ctx context.Context) {
+	deadline := time.Time{}
+	for {
+		var status syscall.WaitStatus
+		pid, err := syscall.Wait4(-1, &status, syscall.WNOHANG, nil)
+		if err == syscall.EINTR || pid > 0 {
+			continue
+		}
+		if err != nil {
+			return
+		}
+		if ctx.Err() != nil {
+			if deadline.IsZero() {
+				deadline = time.Now().Add(time.Second)
+			}
+			if time.Now().After(deadline) {
+				log.Print("PLAYER_CLEANUP_FAILED")
+				return
+			}
+			files, _ := filepath.Glob("/proc/self/task/*/children")
+			for _, f := range files {
+				for _, s := range strings.Fields(readText(f)) {
+					if p, e := strconv.Atoi(s); e == nil && p > 1 {
+						syscall.Kill(p, syscall.SIGKILL)
+					}
+				}
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
+func audioPaths(lab bool) (string, string) {
+	if lab {
+		return "lab-instruction.log", "./lab-tts"
+	}
+	return monitor.InstructionFilePath, "/usr/sbin/tts_play.sh"
+}
+
+// Continue watching during retry and TLS dialing. Never queue offline questions.
+func offlineNotice(parent context.Context, lab bool, last *time.Time) func() {
+	ctx, cancel := context.WithCancel(parent)
+	path, helper := audioPaths(lab)
+	stop := watchInstructions(ctx, path, func(line string) {
+		if !strings.HasPrefix(parse(line), "问哪吒") || time.Since(*last) < time.Minute {
+			return
+		}
+		*last = time.Now()
+		c, end := context.WithTimeout(ctx, 5*time.Second)
+		defer end()
+		fmt.Println("OFFLINE_NOTICE", speak(c, helper, "哪吒暂时离线，请稍后再试。"))
+	})
+	return func() { cancel(); stop() }
+}
+func session(parent context.Context, address string, config *tls.Config, check, lab bool, online func()) error {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	if check {
@@ -93,6 +158,11 @@ func session(parent context.Context, address string, config *tls.Config, check, 
 		return e
 	}
 	defer ws.CloseNow()
+	if online != nil {
+		online()
+	}
+	peers.Store(1)
+	defer peers.Store(0)
 	fmt.Println("paired WSS connected")
 	write := func(m connect.AppMessage) {
 		c, done := context.WithTimeout(ctx, 3*time.Second)
@@ -119,12 +189,7 @@ func session(parent context.Context, address string, config *tls.Config, check, 
 			}
 		}
 	}()
-	path := monitor.InstructionFilePath
-	helper := "/usr/sbin/tts_play.sh"
-	if lab {
-		path = "lab-instruction.log"
-		helper = "./lab-tts"
-	}
+	path, helper := audioPaths(lab)
 	var sample *os.File
 	if check {
 		sample, e = os.CreateTemp(".", "sample-*")
@@ -225,6 +290,18 @@ func session(parent context.Context, address string, config *tls.Config, check, 
 	}
 }
 func main() {
+	if runtime.GOARCH == "riscv64" && len(os.Args) == 2 && os.Args[1] == "-lab-recovery" {
+		must(checkRecovery())
+		return
+	}
+	if runtime.GOARCH == "riscv64" && len(os.Args) == 2 && os.Args[1] == "-lab-detach" {
+		_, err := syscall.Setsid()
+		must(err)
+		must(os.WriteFile("detached.pid", []byte(strconv.Itoa(os.Getpid())), 0600))
+		time.Sleep(10 * time.Second)
+		must(os.WriteFile("detached.late", []byte("late"), 0600))
+		return
+	}
 	if guard("speaker") {
 		return
 	}
@@ -251,7 +328,7 @@ func main() {
 	ctx, end := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer end()
 	if *check {
-		must(session(ctx, *host, cfg, true, false))
+		must(session(ctx, *host, cfg, true, false, nil))
 		return
 	}
 	if lab && !ip.IsLoopback() {
@@ -260,12 +337,33 @@ func main() {
 	if _, e := os.Stat("/usr/sbin/tts_play.sh"); !lab && e != nil {
 		log.Fatal("firmware TTS helper unavailable")
 	}
+	_, _, errno := syscall.Syscall6(syscall.SYS_PRCTL, 36, 1, 0, 0, 0, 0)
+	subreaper = errno == 0
+	if !subreaper {
+		log.Print("SUBREAPER_UNAVAILABLE")
+	}
+	heartbeat()
+	var lastNotice time.Time
+	var offline func()
+	defer func() {
+		if offline != nil {
+			offline()
+		}
+	}()
 	delay := time.Second
 	for ctx.Err() == nil {
 		start := time.Now()
-		err := session(ctx, *host, cfg, false, lab)
+		err := session(ctx, *host, cfg, false, lab, func() {
+			if offline != nil {
+				offline()
+				offline = nil
+			}
+		})
 		if ctx.Err() != nil {
 			return
+		}
+		if offline == nil {
+			offline = offlineNotice(ctx, lab, &lastNotice)
 		}
 		if time.Since(start) >= time.Minute {
 			delay = time.Second

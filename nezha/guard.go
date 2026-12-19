@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -47,6 +48,11 @@ func (l *rollingLog) Write(p []byte) (int, error) {
 // -guard is deliberately separate from -pair and -check. The supervisor
 // re-executes only its own binary. Never store state under a TF mountpoint.
 func guard(role string) bool {
+	dir := filepath.Join(os.TempDir(), "nezha-"+role)
+	if len(os.Args) == 2 && os.Args[1] == "-health" {
+		health(dir, role)
+		return true
+	}
 	if len(os.Args) < 2 || os.Args[1] != "-guard" {
 		return false
 	}
@@ -59,7 +65,6 @@ func guard(role string) bool {
 		fmt.Fprintln(os.Stderr, "expected -guard", flag, "IPv4")
 		os.Exit(2)
 	}
-	dir := filepath.Join(os.TempDir(), "nezha-"+role)
 	if err := os.Mkdir(dir, 0700); err != nil && !os.IsExist(err) {
 		must(err)
 	}
@@ -83,11 +88,35 @@ func guard(role string) bool {
 	defer cancel()
 	pidfile := filepath.Join(dir, "child.pid")
 	defer os.Remove(pidfile)
-	delays := []time.Duration{5 * time.Second, 15 * time.Second, 60 * time.Second}
+	delays := []time.Duration{5 * time.Second, 15 * time.Second, 60 * time.Second, 5 * time.Minute}
 	failures := 0
+	original := exe
+	lastState := ""
 	for ctx.Err() == nil {
+		if exe != original && previousBinary(role) != exe {
+			fmt.Fprintln(activity, "ROLLBACK_REJECTED")
+			exe = original
+		}
+		state := certificateState(role, time.Now())
+		if state != lastState {
+			fmt.Fprintln(activity, state)
+			lastState = state
+		}
+		addr := endpoint(role, os.Args[3])
+		if state == "WAIT_CLOCK" || state == "EXPIRED_OR_CLOCK" || state == "INVALID_PAIR" || addr == "" {
+			select {
+			case <-ctx.Done():
+				return true
+			case <-time.After(5 * time.Second):
+				continue
+			}
+		}
+		args := append([]string(nil), os.Args[2:]...)
+		args[1] = addr
 		start := time.Now()
-		cmd := exec.CommandContext(ctx, exe, os.Args[2:]...)
+		cmd := exec.CommandContext(ctx, exe, args...)
+		cmd.Env = append(os.Environ(), "NEZHA_RUNTIME="+dir)
+		os.Remove(dir + "/beat")
 		cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 		cmd.Stdout, cmd.Stderr = activity, activity
 		cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
@@ -95,8 +124,68 @@ func guard(role string) bool {
 		if err := cmd.Start(); err == nil {
 			fmt.Fprintf(activity, "START pid=%d\n", cmd.Process.Pid)
 			os.WriteFile(pidfile, []byte(fmt.Sprint(cmd.Process.Pid, "\n")), 0600)
-			cmd.Wait()
+			ended := make(chan struct{})
+			go func() { cmd.Wait(); close(ended) }()
+			rebind := false
+			beat := ""
+			progress := start
+			probe := start
+			tick := time.NewTicker(3 * time.Second)
+		watch:
+			for {
+				select {
+				case <-ended:
+					break watch
+				case <-ctx.Done():
+					<-ended
+					break watch
+				case <-tick.C:
+					if fresh := readText(dir + "/beat"); fresh != "" && fresh != beat {
+						beat = fresh
+						progress = time.Now()
+					}
+					if role == "chat" {
+						c, e := net.DialTimeout("tcp4", addr+":4399", time.Second)
+						if e == nil {
+							c.Close()
+							probe = time.Now()
+						}
+					} else {
+						probe = time.Now()
+					}
+					// Pre-heartbeat fallback releases still expose a TCP listener.
+					if (exe == original && time.Since(progress) > 36*time.Second) || time.Since(probe) > 36*time.Second {
+						fmt.Fprintln(activity, "WATCHDOG")
+						cmd.Process.Kill()
+						<-ended
+						break watch
+					}
+					next := endpoint(role, os.Args[3])
+					s := certificateState(role, time.Now())
+					if s != lastState {
+						fmt.Fprintln(activity, s)
+						lastState = s
+					}
+					if (next != "" && next != addr) || s == "WAIT_CLOCK" || s == "EXPIRED_OR_CLOCK" || s == "INVALID_PAIR" {
+						fmt.Fprintln(activity, "REBIND")
+						rebind = true
+						cmd.Process.Signal(syscall.SIGTERM)
+						select {
+						case <-ended:
+						case <-time.After(4 * time.Second):
+							cmd.Process.Kill()
+							<-ended
+						}
+						break watch
+					}
+				}
+			}
+			tick.Stop()
 			os.Remove(pidfile)
+			os.Remove(dir + "/beat")
+			if rebind {
+				continue
+			}
 		}
 		if ctx.Err() != nil {
 			return true
@@ -104,13 +193,15 @@ func guard(role string) bool {
 		if time.Since(start) >= time.Minute {
 			failures = 0
 		}
-		if failures == len(delays) {
-			fmt.Fprintln(activity, "MAINTENANCE repeated early exits; restart guard after repair")
-			<-ctx.Done()
-			return true
+		if failures >= 2 && exe == original {
+			if backup := previousBinary(role); backup != "" {
+				fmt.Fprintln(activity, "ROLLBACK")
+				exe = backup
+				failures = 0
+			}
 		}
-		delay := delays[failures]
-		failures++
+		delay := delays[min(failures, len(delays)-1)]
+		failures = min(failures+1, len(delays))
 		fmt.Fprintln(activity, "RESTART", delay)
 		select {
 		case <-ctx.Done():

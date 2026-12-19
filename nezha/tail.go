@@ -43,6 +43,17 @@ func watchInstructions(ctx context.Context, path string, emit func(string)) func
 	ctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	initial, _ := os.Stat(path)
+	var prefix, initialTail []byte
+	if initial != nil {
+		if f, err := os.Open(path); err == nil {
+			n := min(initial.Size(), int64(128))
+			prefix = make([]byte, n)
+			initialTail = make([]byte, n)
+			f.ReadAt(prefix, 0)
+			f.ReadAt(initialTail, initial.Size()-n)
+			f.Close()
+		}
+	}
 	go func() {
 		defer close(done)
 		var file *os.File
@@ -73,10 +84,13 @@ func watchInstructions(ctx context.Context, path string, emit func(string)) func
 				pos, lines, anchor = 0, lineBuffer{}, nil
 				if initial != nil && os.SameFile(initial, info) {
 					pos = initial.Size()
+					anchor = initialTail
 					if pos > 0 && pos <= info.Size() {
 						file.ReadAt(buf[:1], pos-1)
 						lines.discard = buf[0] != '\n'
 					}
+				} else {
+					prefix = nil
 				}
 				initial = nil
 			}
@@ -84,12 +98,16 @@ func watchInstructions(ctx context.Context, path string, emit func(string)) func
 				return
 			}
 			prev = info
-			if pos > info.Size() || len(anchor) > 0 && !matchesSuffix(file, pos, anchor) {
+			if pos > info.Size() || len(anchor) > 0 && !matchesSuffix(file, pos, anchor) || len(prefix) > 0 && !matchesSuffix(file, int64(len(prefix)), prefix) {
 				pos, lines, anchor = 0, lineBuffer{}, nil
+				prefix = nil
 			}
 			for pos < info.Size() && ctx.Err() == nil {
 				n, err := file.ReadAt(buf[:min(int64(len(buf)), info.Size()-pos)], pos)
 				if n > 0 {
+					if len(prefix) < 128 {
+						prefix = append(prefix, buf[:min(n, 128-len(prefix))]...)
+					}
 					lines.feed(buf[:n], emit)
 					pos += int64(n)
 					anchor = append(anchor, buf[:n]...)

@@ -10,6 +10,54 @@ import (
 	"github.com/cxjava/open-xiaoai/apps/client/services/connect"
 )
 
+// Run on the board against a fresh temporary pair; never set the system clock.
+func checkRecovery() error {
+	now := time.Now()
+	for _, tc := range []struct {
+		at   time.Time
+		want string
+	}{
+		{time.Unix(0, 0), "WAIT_CLOCK"}, {now, "VALID"},
+		{now.AddDate(2, 0, -20), "RENEW_SOON"}, {now.AddDate(3, 0, 0), "EXPIRED_OR_CLOCK"},
+	} {
+		for _, role := range []string{"chat", "speaker"} {
+			if got := certificateState(role, tc.at); !strings.HasPrefix(got, tc.want) {
+				return fmt.Errorf("cert state %s: %s", role, got)
+			}
+		}
+	}
+	fmt.Println("PASS reset clock, validity, renewal warning and expiration")
+	if endpoint("chat", "auto") == "" || endpoint("speaker", "localhost") != "127.0.0.1" || endpoint("speaker", "8.8.8.8") != "" {
+		return fmt.Errorf("endpoint selection")
+	}
+	fmt.Println("PASS br-lan, local DNS and address restrictions")
+	file, err := os.CreateTemp(".", "sample-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	defer file.Close()
+	suffix := strings.Repeat("x", 160) + "\n"
+	fmt.Fprint(file, "old\n", suffix)
+	events := make(chan string, 8)
+	stop := watchInstructions(context.Background(), file.Name(), func(line string) { events <- line })
+	defer stop()
+	time.Sleep(250 * time.Millisecond)
+	if err := os.WriteFile(file.Name(), []byte("new\n"+suffix), 0600); err != nil {
+		return err
+	}
+	select {
+	case s := <-events:
+		if s != "new" {
+			return fmt.Errorf("stale instruction after overwrite")
+		}
+	case <-time.After(time.Second):
+		return fmt.Errorf("equal size overwrite missed")
+	}
+	fmt.Println("PASS equal-size rewrite with identical suffix")
+	return nil
+}
+
 // Keep reading while delaying an acknowledgement; a blocking fake speaker
 // would hide any speak_text that the server sent before stop completed.
 func checkTurns(ctx context.Context, receive func() (*connect.Request, error), file *os.File, reply func(string, int)) error {
