@@ -2,6 +2,8 @@
 
 # Open-XiaoAI
 
+> **哪吒定制开发分支 `nezha-dev`**：[OH2P ＋ D1-H 构建与板端测试](nezha/README.md) · [待验证问题](nezha/ISSUES.md)。本分支的 `nezha/` 是配套的固定应答联调版，使用双向证书；下文是上游通用版说明，客户端与部署命令不可混用。
+
 把小爱音箱变成你自己的 AI 音箱。
 
 Open-XiaoAI 通过运行在音箱上的 client 补丁程序，把小爱音箱的语音识别、音频输入、播放状态和远程执行能力交给你自己的 Server。你可以接入 Chat 类大模型、Gemini Live 实时语音模型，也可以让音箱播放本地音乐、网络音乐，并借助 LX Sync Server 搜索和下载歌曲。
