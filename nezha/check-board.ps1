@@ -31,8 +31,10 @@ echo 'unpaired client rejected'
 ./test-client-d1 -host 127.0.0.1 -check
 ./test-client-d1 -host 127.0.0.1 -check
 sleep 1
-test "$(grep -c '^TTS_OK$' status)" = 2
+test "$(grep -c '^TTS_OK$' status)" = 6
 test "$(grep -c '^TTS_FAILED$' status)" = 2
+test "$(grep -c '^STOP_FAILED$' status)" = 2
+test "$(grep -c '^TTS_SUPERSEDED$' status)" = 2
 echo BOARD_PASS
 '@
     $result = & $adb -s $serial shell ($script.Replace('WORKDIR',$dir).Replace("`r",''))

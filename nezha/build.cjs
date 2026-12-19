@@ -30,27 +30,25 @@ overlay('server.go',[
  ['return server.Serve(listener)','return servePaired(server,listener)']
 ])
 overlay('speaker.go',[
- [/script := fmt.Sprintf\("\/usr\/sbin\/tts_play.sh[\s\S]*?return err\n}/,`resp, err := connect.GetRPC().CallRemote("speak_text", text, &timeoutMs)
- if err != nil {return err}
- var result struct{ Exit *int \`json:"exit_code"\` }
- if (resp.Code!=nil && *resp.Code!=0) || resp.Data==nil || json.Unmarshal(*resp.Data,&result)!=nil || result.Exit==nil || *result.Exit!=0 {
-   log.Print("TTS_FAILED")
-   return fmt.Errorf("speaker failed or missing exit status")
- }
- log.Print("TTS_OK")
- return nil
+ [/script := fmt.Sprintf\("\/usr\/sbin\/tts_play.sh[\s\S]*?return err\n}/,`return fmt.Errorf("unscoped playback disabled")
 }`]
 ])
 overlay('engine.go',[
- ['// 2. Check keyword match',`if e.Config().LLM.Model=="offline" { e.speaker.PlayTTS("哪吒已连接，当前是语音测试模式。",true); return }
- // 2. Check keyword match`]
+ ['e.handleInstruction(data)', 'e.handleInstruction(event.ID, data)'],
+ ['handleInstruction(data []byte)', 'handleInstruction(turn string, data []byte)'],
+ ['decision, keyword := cfg.instructionDecision(text)',`decision, keyword := cfg.instructionDecision(text)
+ if cfg.LLM.Model == "offline" {
+   offlineTurn(cfg, turn, text, decision)
+   return
+ }`]
 ])
 const overlayFile=path.join(tmp,'overlay.json')
 fs.writeFileSync(overlayFile,JSON.stringify({Replace}))
-const build=(file,arch,source)=>run(['build','-trimpath','-buildvcs=false','-mod=readonly','-ldflags=-s -w',...(source==='.'?['-overlay',overlayFile]:[]),'-o',path.join(out,file),source],chat,{GOOS:'linux',GOARCH:arch,...(arch==='arm'?{GOARM:'7'}:{GORISCV64:'rva20u64'})})
-build('oh2p-client','arm',path.join(root,'client.go'))
-build('test-client','riscv64',path.join(root,'client.go'))
-build('chat','riscv64','.')
+const client=['client.go','check.go','tail.go'].map(name=>path.join(root,name))
+const build=(file,arch,source)=>run(['build','-trimpath','-buildvcs=false','-mod=readonly','-ldflags=-s -w','-o',path.join(out,file),...source],chat,{GOOS:'linux',GOARCH:arch,...(arch==='arm'?{GOARM:'7'}:{GORISCV64:'rva20u64'})})
+build('oh2p-client','arm',client)
+build('test-client','riscv64',client)
+build('chat','riscv64',['-overlay',overlayFile,'.'])
 run(['run',path.join(root,'clock.go')],out)
 for(const name of ['oh2p-client','chat-d1','test-client-d1']){
  const b=fs.readFileSync(path.join(out,name))

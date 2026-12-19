@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -76,7 +77,7 @@ func session(address string, config *tls.Config, check bool) error {
 	defer cancel()
 	if check {
 		var stop context.CancelFunc
-		ctx, stop = context.WithTimeout(ctx, 10*time.Second)
+		ctx, stop = context.WithTimeout(ctx, 20*time.Second)
 		defer stop()
 	}
 	h := &http.Client{Transport: &http.Transport{TLSClientConfig: config}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
@@ -124,14 +125,11 @@ func session(address string, config *tls.Config, check bool) error {
 		defer os.Remove(path)
 		defer sample.Close()
 	}
-	m := monitor.NewFileMonitor()
+	var latest atomic.Value
 	last := ""
 	var seen time.Time
-	m.Start(path, func(ev monitor.FileMonitorEvent) {
-		if ev.Type != "NewLine" {
-			return
-		}
-		text := parse(ev.Line)
+	stopMonitor := watchInstructions(ctx, path, func(line string) {
+		text := parse(line)
 		if text == "" || text == last && time.Since(seen) < 1500*time.Millisecond {
 			return
 		}
@@ -139,87 +137,76 @@ func session(address string, config *tls.Config, check bool) error {
 		body, _ := json.Marshal(monitor.FileMonitorEvent{Type: "NewLine", Line: instruction(text, true)})
 		data := json.RawMessage(body)
 		event := connect.NewEvent("instruction", &data)
+		latest.Store(event.ID)
 		write(connect.AppMessage{Event: &event})
 	})
-	defer m.Stop()
-	if check {
-		time.Sleep(350 * time.Millisecond)
-		fmt.Fprintln(sample, instruction("打开客厅灯", true))
-		fmt.Fprintln(sample, instruction("问哪吒播报测试", false))
-		fmt.Fprintln(sample, instruction("小爱同学，问哪吒，连接测试。", true))
-		fmt.Fprintln(sample, instruction("问哪吒连接测试", true))
-	}
+	defer stopMonitor()
 	reply := func(id string, code int) {
 		b, _ := json.Marshal(map[string]int{"exit_code": code})
 		resp := connect.DataResponse(b)
 		resp.ID = id
 		write(connect.AppMessage{Response: &resp})
 	}
-	var playing context.CancelFunc
-	defer func() {
-		if playing != nil {
-			playing()
-		}
-	}()
-	stage := 0
-	for {
-		var msg connect.AppMessage
-		if e := wsjson.Read(ctx, ws, &msg); e != nil {
-			return e
-		}
-		r := msg.Request
-		if r == nil {
-			continue
-		}
-		switch r.Command {
-		case "stop_tts":
-			if playing != nil {
-				playing()
-				playing = nil
+	receive := func() (*connect.Request, error) {
+		for {
+			var msg connect.AppMessage
+			if e := wsjson.Read(ctx, ws, &msg); e != nil {
+				return nil, e
 			}
-			reply(r.ID, 0)
-			if check {
-				switch stage {
-				case 0, 2:
-					stage++
-				case 4:
-					fmt.Println("PASS stop command")
-					return nil
-				default:
-					return fmt.Errorf("unexpected stop %d", stage)
-				}
+			r := msg.Request
+			if r == nil {
+				continue
 			}
-		case "speak_text":
-			var text string
-			if r.Payload == nil || json.Unmarshal(*r.Payload, &text) != nil {
+			var data struct{ Turn, Text string }
+			if r.Payload == nil || json.Unmarshal(*r.Payload, &data) != nil || data.Turn == "" {
 				reply(r.ID, 2)
 				continue
 			}
-			if check {
-				switch {
-				case stage == 1 && text == "哪吒已连接，语音测试成功。":
-					reply(r.ID, 0)
-					fmt.Println("PASS connection reply")
-					stage++
-					time.Sleep(250 * time.Millisecond)
-					fmt.Fprintln(sample, instruction("问哪吒，播报测试", true))
-				case stage == 3 && strings.HasPrefix(text, "这是哪吒的播报测试"):
-					reply(r.ID, 1)
-					fmt.Println("injected exit 1")
-					stage++
-					time.Sleep(250 * time.Millisecond)
-					fmt.Fprintln(sample, instruction("停止", true))
-				default:
-					return fmt.Errorf("unexpected reply at stage %d", stage)
-				}
+			if data.Turn != latest.Load() {
+				reply(r.ID, 3)
 				continue
 			}
-			if playing != nil {
-				playing()
+			return r, nil
+		}
+	}
+	if check {
+		return checkTurns(ctx, receive, sample, reply)
+	}
+	var playing context.CancelFunc
+	var finished chan struct{}
+	stopPlayback := func() {
+		if playing != nil {
+			playing()
+			<-finished
+			playing = nil
+		}
+	}
+	defer stopPlayback()
+	for {
+		r, err := receive()
+		if err != nil {
+			return err
+		}
+		switch r.Command {
+		case "stop_tts":
+			stopPlayback()
+			reply(r.ID, 0)
+		case "speak_text":
+			var data struct{ Text string }
+			if json.Unmarshal(*r.Payload, &data) != nil {
+				reply(r.ID, 2)
+				continue
 			}
+			stopPlayback()
 			c, end := context.WithTimeout(ctx, 60*time.Second)
 			playing = end
-			go func(id, s string) { defer end(); reply(id, speak(c, s)) }(r.ID, text)
+			finished = make(chan struct{})
+			go func(id, s string, done chan struct{}) {
+				defer end()
+				code := speak(c, s)
+				close(done)
+				reply(id, code)
+			}(r.ID, data.Text, finished)
 		default:
 			resp := connect.ErrorResponse(r.ID, fmt.Errorf("unsupported command"))
 			write(connect.AppMessage{Response: &resp})

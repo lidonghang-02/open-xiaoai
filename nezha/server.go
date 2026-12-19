@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"flag"
 	"fmt"
@@ -16,7 +17,53 @@ import (
 	"net/http"
 	"os"
 	"time"
+
+	"github.com/cxjava/open-xiaoai/apps/client/services/connect"
 )
+
+func speakerCommand(command, turn, text string, timeout uint64) int {
+	resp, err := connect.GetRPC().CallRemote(command, map[string]string{"turn": turn, "text": text}, &timeout)
+	var result struct {
+		Exit *int `json:"exit_code"`
+	}
+	if err != nil || (resp.Code != nil && *resp.Code != 0) || resp.Data == nil ||
+		json.Unmarshal(*resp.Data, &result) != nil || result.Exit == nil {
+		return -1
+	}
+	return *result.Exit
+}
+
+// The upstream event worker is ordered, and RPC responses are handled by a
+// separate reader. Wait for stop here, but never block new stops on playback.
+func offlineTurn(cfg *AppConfig, turn, text string, decision instructionDecision) {
+	if turn == "" || decision == instructionDecisionIgnore {
+		return
+	}
+	if speakerCommand("stop_tts", turn, "", 1500) != 0 {
+		log.Print("STOP_FAILED")
+		return
+	}
+	if decision != instructionDecisionCallAI {
+		return
+	}
+	answer := "哪吒已连接，当前是语音测试模式。"
+	for _, r := range cfg.CustomReplies {
+		if r.Match == text {
+			answer = r.Text
+			break
+		}
+	}
+	go func() {
+		switch speakerCommand("speak_text", turn, answer, 65000) {
+		case 0:
+			log.Print("TTS_OK")
+		case 3:
+			log.Print("TTS_SUPERSEDED")
+		default:
+			log.Print("TTS_FAILED")
+		}
+	}()
+}
 
 func must(err error) {
 	if err != nil {
@@ -113,7 +160,7 @@ func main() {
 type statusOnly struct{}
 
 func (statusOnly) Write(b []byte) (int, error) {
-	for _, s := range []string{"TTS_FAILED", "TTS_OK"} {
+	for _, s := range []string{"TTS_FAILED", "TTS_OK", "STOP_FAILED", "TTS_SUPERSEDED"} {
 		if string(b) == "OHA "+s+"\n" {
 			fmt.Println(s)
 		}
