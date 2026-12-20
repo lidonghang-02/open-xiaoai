@@ -48,7 +48,23 @@ adb devices -l
 
 **尚未验收：** ARMv7 在具体固件上的可执行性、真实识别日志格式、原生抢答、实际声音、音量、进程打断后播放器是否立即停止及 Wi-Fi 到有线 LAN 的连通性。`TTS_OK` 仅代表脚本退出码 0。测试已退出，没有常驻进程或保留的配对私钥。
 
-## OH2P 1.62.41 原厂 USB 验证（2026-12-20）
+## 主线：Open-XiaoAI 原生识别与播报（2026-12-20）
+
+目标设备 OH2P 当前版本为 1.62.41。[Go 上游发布附件](https://github.com/cxjava/open-xiaoai/releases/tag/v20260312) 中的 1.60.2 是原厂包，1.58.6 才有对应补丁。未确认 1.62.41 的同版固件、恢复条件或可用的客户端运行入口。以下为客户端适配，不是固件补丁。USB 仅作备选。
+
+在具备本机管理权限、能运行 ARMv7 客户端的音箱上，先从受信任的本地工作目录运行 `./oh2p-client -native-check`，在 20 秒内说“小爱同学，问哪吒，连接测试”。只统计启动后的新日志，不连接服务端、不朗读、不输出原文。`final` 为最终识别数，`routed` 为命中前缀或停止词的数量。`tts_executable` 仅说明检测到可执行文件；实际朗读需另验。`lines=0` 时先确认日志路径、读取权限和是否产生了新事件。已有脱敏 JSON 行可在板端用 `./test-client-d1 -native-sample < sample.jsonl` 离线核对。
+
+默认使用上游 `instruction.log` 和 `tts_play.sh`。若实测路径不同，可在客户端工作目录放置本地 `native.json`，例如：
+
+```json
+{"instruction_log":"/tmp/mico_aivs_lab/instruction.log","tts_helper":"/usr/sbin/tts_play.sh"}
+```
+
+仅接受 `/tmp/` 或 `/var/log/` 下的 `instruction.log`，播报脚本仅允许 `/usr/sbin/tts_play.sh` 或 `/usr/bin/tts_play.sh`。修改后重新启动客户端。识别事件支持直接 JSON 或一层 Open-XiaoAI `NewLine` 字符串封装；兼容事件名称大小写、`is_final` 与 `isFinal`。标志必须为布尔真，缺失或相互冲突时丢弃。这些变体已用构造样本测试，尚未确认 1.62.41 的实际格式。
+
+哪吒板端 `check-board.ps1` 验证 6 条模拟日志（2 条最终识别、1 条命中）、只读观察、非法脚本拒绝及两轮带配对通信的回归，结果 `BOARD_PASS`。实机原生验证按下文“Open-XiaoAI 临时联调”继续。
+
+## 备用：OH2P 1.62.41 原厂 USB 验证（2026-12-20）
 
 新机配网后显示 1.62.41。Windows 枚举出 USB 音频输入和输出，哪吒内核启用 `CONFIG_SND_USB_AUDIO`，具备 `aplay`、`arecord`。板端合成 PCM、声卡筛选自检通过；针对该音箱的单播 MediaRenderer 查询未收到声明，不能据此排除所有投放协议。原生 Open-XiaoAI 客户端仍需验证同版本的识别日志与播放脚本，不能据此判定旧固件能通用。
 

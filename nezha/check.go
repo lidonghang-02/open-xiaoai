@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
@@ -116,7 +117,10 @@ func checkTurns(ctx context.Context, receive func() (*connect.Request, error), f
 		}
 		fmt.Println("PASS split line and dedup")
 	}
-	fmt.Fprintln(file, instruction("问哪吒，今天几号", true))
+	variant := strings.NewReplacer("SpeechRecognizer", "speechrecognizer", "RecognizeResult", "recognizeresult", "is_final", "isFinal").Replace(instruction("问哪吒，今天几号", true))
+	if err := json.NewEncoder(file).Encode(map[string]string{"NewLine": variant}); err != nil {
+		return err
+	}
 	stop := next(wait)
 	if stop == nil || stop.Command != "stop_tts" {
 		return fmt.Errorf("FAIL ordinary reply before stop")

@@ -1,5 +1,6 @@
 /pair/
 /pair.*/
+/native.json
 *.key
 *.log
 /sample-*

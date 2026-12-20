@@ -50,17 +50,7 @@ func instruction(s string, final bool) string {
 	return string(b)
 }
 func parse(line string) string {
-	var v struct {
-		Header  struct{ Namespace, Name string }
-		Payload struct {
-			Final   bool `json:"is_final"`
-			Results []struct{ Text string }
-		}
-	}
-	if json.Unmarshal([]byte(line), &v) != nil || v.Header.Namespace != "SpeechRecognizer" || v.Header.Name != "RecognizeResult" || !v.Payload.Final || len(v.Payload.Results) == 0 {
-		return ""
-	}
-	return normalize(v.Payload.Results[0].Text)
+	return normalize(nativeText(line))
 }
 
 // The helper path is fixed locally, never supplied over the network.
@@ -124,7 +114,7 @@ func audioPaths(lab bool) (string, string) {
 	if lab {
 		return "lab-instruction.log", "./lab-tts"
 	}
-	return monitor.InstructionFilePath, "/usr/sbin/tts_play.sh"
+	return native.Log, native.TTS
 }
 
 // Continue watching during retry and TLS dialing. Never queue offline questions.
@@ -307,11 +297,24 @@ func main() {
 	}
 	host := flag.String("host", "", "board IPv4")
 	check := flag.Bool("check", false, "simulate ASR and TTS without accessing audio")
+	probe := flag.Bool("native-check", false, "observe new native events for 20 seconds without connecting or playing")
+	sample := flag.Bool("native-sample", false, "check JSON lines from stdin without printing text")
 	var lab bool
 	if runtime.GOARCH == "riscv64" {
 		flag.BoolVar(&lab, "lab", false, "board-only loopback fixtures")
 	}
 	flag.Parse()
+	if *sample {
+		must(sampleNative(os.Stdin))
+		return
+	}
+	if *probe || (!lab && !*check) {
+		must(loadNative())
+	}
+	if *probe {
+		must(probeNative())
+		return
+	}
 	ip := net.ParseIP(*host)
 	if ip == nil || ip.To4() == nil || (!ip.IsLoopback() && !ip.IsPrivate()) {
 		log.Fatal("expected LAN or loopback IPv4")
@@ -334,7 +337,7 @@ func main() {
 	if lab && !ip.IsLoopback() {
 		log.Fatal("lab mode requires loopback")
 	}
-	if _, e := os.Stat("/usr/sbin/tts_play.sh"); !lab && e != nil {
+	if !lab && !executable(native.TTS) {
 		log.Fatal("firmware TTS helper unavailable")
 	}
 	_, _, errno := syscall.Syscall6(syscall.SYS_PRCTL, 36, 1, 0, 0, 0, 0)

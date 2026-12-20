@@ -28,6 +28,28 @@ date
 sha256sum chat-d1 test-client-d1
 ./chat-d1 -pair
 ./test-client-d1 -lab-recovery
+cat >events.jsonl <<'EVENTS'
+{"header":{"namespace":"SpeechRecognizer","name":"RecognizeResult"},"payload":{"is_final":true,"results":[{"text":"打开灯"}]}}
+{"header":{"namespace":"SpeechRecognizer","name":"RecognizeResult"},"payload":{"isFinal":true,"results":[{"text":"问哪吒连接测试"}]}}
+{"header":{"namespace":"SpeechRecognizer","name":"RecognizeResult"},"payload":{"is_final":false,"isFinal":true,"results":[{"text":"问哪吒中间结果"}]}}
+{"header":{"namespace":"SpeechRecognizer","name":"RecognizeResult"},"payload":{"isFinal":"true","results":[{"text":"问哪吒错误类型"}]}}
+{"header":{"namespace":"SpeechRecognizer","name":"RecognizeResult"},"payload":{"results":[{"text":"问哪吒未结束"}]}}
+{"header":{"namespace":"Other","name":"RecognizeResult"},"payload":{"is_final":true,"results":[{"text":"问哪吒错误事件"}]}}
+EVENTS
+test "$(./test-client-d1 -native-sample < events.jsonl)" = "lines=6 final=2 routed=1"
+echo '{"tts_helper":"/bin/sh"}' >native.json
+if ./test-client-d1 -native-check; then exit 1; fi
+echo '{"instruction_log":"WORKDIR/instruction.log"}' >native.json
+echo '{}' >instruction.log
+./test-client-d1 -native-check >probe.log 2>&1 &
+observer=$!
+sleep 1
+cat events.jsonl >>instruction.log
+wait "$observer" || true
+grep '^lines=6 final=2 routed=1$' probe.log
+if grep -q 'tts_executable=false' probe.log; then grep -q 'TTS helper unavailable' probe.log; fi
+rm native.json events.jsonl instruction.log probe.log
+echo 'PASS native ASR variants, routing, observer and helper restrictions'
 sh -n start.sh
 # Only replace mount/network inputs and final exec in this isolated fixture.
 sed -e 's|/proc/mounts|mounts|' -e 's|cd /mnt/nezha/assistant|cd .|' -e 's|/etc/nezha-chat|./nezha-chat|g' -e 's|exec ./chat-d1|echo RUN chat-d1|' start.sh > fixture.sh

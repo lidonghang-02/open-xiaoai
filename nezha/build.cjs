@@ -52,7 +52,7 @@ overlay('engine.go',[
 ])
 const overlayFile=path.join(tmp,'overlay.json')
 fs.writeFileSync(overlayFile,JSON.stringify({Replace}))
-const client=['client.go','check.go','tail.go','guard.go','health.go'].map(name=>path.join(root,name))
+const client=['client.go','native.go','check.go','tail.go','guard.go','health.go'].map(name=>path.join(root,name))
 const build=(file,arch,source)=>run(['build','-trimpath','-buildvcs=false','-mod=readonly','-ldflags=-s -w','-o',path.join(out,file),...source],chat,{GOOS:'linux',GOARCH:arch,...(arch==='arm'?{GOARM:'7'}:{GORISCV64:'rva20u64'})})
 build('oh2p-client','arm',client)
 build('test-client','riscv64',client)
