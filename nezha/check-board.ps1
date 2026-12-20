@@ -18,6 +18,8 @@ try {
     if ($LASTEXITCODE) { throw 'upload failed' }
     & $adb -s $serial push -Z "$PSScriptRoot/nezha-chat-start.sh" "$dir/start.sh"
     if ($LASTEXITCODE) {throw 'launcher upload failed'}
+    & $Adb -s $Serial push -Z "$PSScriptRoot/../docs/shells/tts_play.sh" "$dir/stock.txt"
+    if ($LASTEXITCODE) {throw 'TTS fixture upload failed'}
     $script = @'
 set -e
 umask 077
@@ -28,6 +30,22 @@ date
 sha256sum chat-d1 test-client-d1
 ./chat-d1 -pair
 ./test-client-d1 -lab-recovery
+tr -d '\r' <stock.txt >tts_play.sh
+cat >ubus <<'STUB'
+#!/bin/sh
+test "$1 $2 $3" = 'call mibrain text_to_speech' || exit 1
+printf '%s' "$4" >payload
+: >fixture.wav
+printf '%s\n' '{"info":"{\"path\":\"fixture.wav\"}"}'
+STUB
+cat >miplayer <<'STUB'
+#!/bin/sh
+test "$1 $2" = '-f fixture.wav' || exit 2
+if test -e fail; then echo failed >played; exit 7; fi
+echo ok >played
+STUB
+chmod 700 ubus miplayer tts_play.sh
+PATH="$PWD:$PATH" ./test-client-d1 -lab-stock-tts
 cat >events.jsonl <<'EVENTS'
 {"header":{"namespace":"SpeechRecognizer","name":"RecognizeResult"},"payload":{"is_final":true,"results":[{"text":"打开灯"}]}}
 {"header":{"namespace":"SpeechRecognizer","name":"RecognizeResult"},"payload":{"isFinal":true,"results":[{"text":"问哪吒连接测试"}]}}

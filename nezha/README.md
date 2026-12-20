@@ -50,7 +50,15 @@ adb devices -l
 
 ## 主线：Open-XiaoAI 原生识别与播报（2026-12-20）
 
-目标设备 OH2P 当前版本为 1.62.41。[Go 上游发布附件](https://github.com/cxjava/open-xiaoai/releases/tag/v20260312) 中的 1.60.2 是原厂包，1.58.6 才有对应补丁。未确认 1.62.41 的同版固件、恢复条件或可用的客户端运行入口。以下为客户端适配，不是固件补丁。USB 仅作备选。
+目标设备 OH2P 当前版本为 1.62.41。采用 Open-XiaoAI 原生识别、播报和配对客户端。已取得并静态检查同版 OTA；尚未验证实体机恢复条件和客户端安装入口。以下为客户端适配，不是固件补丁。USB 音频工具仅保留历史测试记录，不参与部署。
+
+### 同版固件核验与客户端适配
+
+从[小米 CDN](https://cdn.cnbj1.fds.api.mi-img.com/xiaoqiang/rom/oh2p/mico_all_3c21565bd_1.62.41.bin) 取得 38,257,560 字节包，SHA-256 与[社区记录](https://github.com/rolazd/xiaoai-doubao/blob/main/setup/firmware.py) 相同。Open-XiaoAI `tools/client-patch/src/extract.py` 核对 CRC32 和文件名摘要后提取到独立工作目录 `stock/`。在该工作目录中保留原名 OTA、`stock/root.squashfs` 和 PyPI 的 `PySquashfsImage-0.9.0-py2.py3-none-any.whl`。构建客户端后从 `nezha/` 运行 `python -B check-stock.py <工作目录>`。只读检查不等于厂商签名验证或设备备份。固件与第三方依赖均不入库。
+
+`STOCK_STATIC_PASS`：版本、ARM ELF 类型、ASR 关键词、TTS 依赖及脚本一致。`instruction.log` 等字符串不能证明运行时会输出日志。原厂 `tts_play.sh` 与仓库 `docs/shells/tts_play.sh` 统一 LF 后逐字节一致。脚本直接把参数插入 JSON，且 EXIT 清理会把播放器非零结果覆盖为 0。客户端只对已确认摘要做 JSON 转义和前导短横线编码，并要求脚本明确报告成功，缺失回执判为失败。
+
+`check-board.ps1` 在哪吒运行上述脚本，用临时 `ubus` 和 `miplayer` 替身注入故障，未调用小米云端或实体播放器。复现退出码误报，验证失败识别、引号、反斜线、换行及 `--loop` 文本往返，随后两轮基础回归通过。实体 OH2P 上的原生识别、出声及打断仍须单独验收。
 
 在具备本机管理权限、能运行 ARMv7 客户端的音箱上，先从受信任的本地工作目录运行 `./oh2p-client -native-check`，在 20 秒内说“小爱同学，问哪吒，连接测试”。只统计启动后的新日志，不连接服务端、不朗读、不输出原文。`final` 为最终识别数，`routed` 为命中前缀或停止词的数量。`tts_executable` 仅说明检测到可执行文件；实际朗读需另验。`lines=0` 时先确认日志路径、读取权限和是否产生了新事件。已有脱敏 JSON 行可在板端用 `./test-client-d1 -native-sample < sample.jsonl` 离线核对。
 

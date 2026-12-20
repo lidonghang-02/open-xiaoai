@@ -58,14 +58,23 @@ func speak(ctx context.Context, helper, text string) int {
 	if text == "" || len(text) > 4096 || strings.ContainsRune(text, 0) {
 		return 2
 	}
+	stock := stockHelper(helper)
+	if stock {
+		text = stockArgument(text)
+	}
 	cmd := exec.CommandContext(ctx, helper, text)
+	var receipt stockReceipt
+	if stock {
+		cmd.Stdout = &receipt
+		cmd.WaitDelay = time.Second
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	err := cmd.Run()
 	if subreaper {
 		drainPlayer(ctx)
 	}
-	if err != nil || ctx.Err() != nil {
+	if err != nil || ctx.Err() != nil || (stock && !receipt.ok) {
 		if ctx.Err() == context.Canceled {
 			return 3
 		}
@@ -280,6 +289,10 @@ func session(parent context.Context, address string, config *tls.Config, check, 
 	}
 }
 func main() {
+	if runtime.GOARCH == "riscv64" && len(os.Args) == 2 && os.Args[1] == "-lab-stock-tts" {
+		must(checkStockTTS())
+		return
+	}
 	if runtime.GOARCH == "riscv64" && len(os.Args) == 2 && os.Args[1] == "-lab-recovery" {
 		must(checkRecovery())
 		return

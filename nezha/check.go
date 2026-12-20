@@ -5,11 +5,62 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"strings"
 	"time"
 
 	"github.com/cxjava/open-xiaoai/apps/client/services/connect"
 )
+
+func checkStockTTS() error {
+	const helper = "./tts_play.sh"
+	if !stockHelper(helper) {
+		return fmt.Errorf("unexpected firmware TTS script")
+	}
+	if _, err := os.Stat("/usr/bin/mphelper"); !os.IsNotExist(err) {
+		return fmt.Errorf("requires isolated fixture board")
+	}
+	for _, name := range []string{"ubus", "miplayer"} {
+		got, err := exec.LookPath(name)
+		wd, _ := os.Getwd()
+		if err != nil || got != wd+"/"+name {
+			return fmt.Errorf("missing fixture %s", name)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := os.WriteFile("fail", nil, 0600); err != nil {
+		return err
+	}
+	defer os.Remove("fail")
+	if err := exec.CommandContext(ctx, helper, "baseline").Run(); err != nil || readText("played") != "failed" {
+		return fmt.Errorf("failure fixture did not reach player")
+	}
+	fmt.Println("REPRO stock player failed but script exited 0")
+	if speak(ctx, helper, "failure") != 1 {
+		return fmt.Errorf("masked player failure")
+	}
+	if err := os.Remove("fail"); err != nil {
+		return err
+	}
+	for _, text := range []string{"哪吒已连接。", "-测试 \"quoted\"\\path\n第二行", "--loop"} {
+		if err := os.Remove("played"); err != nil {
+			return err
+		}
+		if speak(ctx, helper, text) != 0 || readText("played") != "ok" {
+			return fmt.Errorf("stock script playback failure")
+		}
+		var payload struct {
+			Text string
+			Save int
+		}
+		if json.Unmarshal([]byte(readText("payload")), &payload) != nil || payload.Text != text || payload.Save != 1 {
+			return fmt.Errorf("changed stock TTS argument")
+		}
+	}
+	fmt.Println("PASS stock TTS receipt, JSON roundtrip and leading dash")
+	return nil
+}
 
 // Run on the board against a fresh temporary pair; never set the system clock.
 func checkRecovery() error {

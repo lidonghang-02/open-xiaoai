@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -23,6 +24,57 @@ type nativePaths struct {
 }
 
 var native = nativePaths{monitor.InstructionFilePath, "/usr/sbin/tts_play.sh"}
+
+// OH2P 1.62.41 interpolates its argument inside a JSON string and its
+// EXIT trap exits 0 even on miplayer failure. Scope this ABI to exact bytes.
+const stockHelperSHA = "7d6b186ba819321ebd81c7215f816420740f291e7b69e6bd84761093fd77f48c"
+
+func stockHelper(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(f, 10047))
+	return err == nil && n == 10046 && fmt.Sprintf("%x", h.Sum(nil)) == stockHelperSHA
+}
+
+func stockArgument(text string) string {
+	raw, _ := json.Marshal(text)
+	arg := string(raw[1 : len(raw)-1])
+	if strings.HasPrefix(arg, "-") {
+		arg = `\u002d` + arg[1:]
+	}
+	return arg
+}
+
+// Inspect only complete log lines; do not forward the helper's text to logs.
+type stockReceipt struct {
+	line []byte
+	long bool
+	ok   bool
+}
+
+func (r *stockReceipt) Write(b []byte) (int, error) {
+	for _, c := range b {
+		if c == '\n' {
+			if !r.long {
+				_, message, found := strings.Cut(string(r.line), "] - Script finished with exit code: ")
+				if found {
+					r.ok = message == "0"
+				}
+			}
+			r.line = r.line[:0]
+			r.long = false
+		} else if len(r.line) < 256 {
+			r.line = append(r.line, c)
+		} else {
+			r.long = true
+		}
+	}
+	return len(b), nil
+}
 
 func loadNative() error {
 	f, err := os.Open("native.json")
@@ -136,7 +188,7 @@ func sampleNative(r io.Reader) error {
 
 func probeNative() error {
 	helper := executable(native.TTS)
-	fmt.Printf("arch=%s tts_executable=%t observation_seconds=20\n", runtime.GOARCH, helper)
+	fmt.Printf("arch=%s tts_executable=%t stock_tts_match=%t observation_seconds=20\n", runtime.GOARCH, helper, helper && stockHelper(native.TTS))
 	var c nativeCounts
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
