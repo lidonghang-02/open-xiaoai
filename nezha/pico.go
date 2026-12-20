@@ -24,7 +24,14 @@ type picoBridgeConfig struct {
 
 type picoClient struct {
 	cfg picoBridgeConfig
-	mu  sync.Mutex
+
+	askMu   sync.Mutex
+	writeMu sync.Mutex
+	mu      sync.Mutex
+	conn    *websocket.Conn
+	answer  chan picoMessage
+
+	onProactive func(string)
 }
 
 type picoMessage struct {
@@ -52,57 +59,131 @@ func loadPicoConfig(path string) (*picoClient, error) {
 	return &picoClient{cfg: cfg}, nil
 }
 
+// Run holds one persistent connection to the gateway for the production
+// session. PicoClaw broadcasts both question answers and proactive cron
+// messages on this session; while an Ask is waiting, messages are routed to
+// that request, otherwise final assistant messages are delivered to onProactive.
+func (p *picoClient) Run(ctx context.Context, onProactive func(string)) {
+	p.onProactive = onProactive
+	delay := time.Second
+	for ctx.Err() == nil {
+		headers := http.Header{}
+		headers.Set("Authorization", "Bearer "+p.cfg.Token)
+		ws, _, err := websocket.Dial(ctx, p.cfg.URL, &websocket.DialOptions{HTTPHeader: headers})
+		if err != nil {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(delay):
+			}
+			if delay < 15*time.Second {
+				delay *= 2
+			}
+			continue
+		}
+		delay = time.Second
+		p.mu.Lock()
+		p.conn = ws
+		p.mu.Unlock()
+		for {
+			var m picoMessage
+			if err := wsjson.Read(ctx, ws, &m); err != nil {
+				break
+			}
+			p.dispatch(m)
+		}
+		ws.CloseNow()
+		p.mu.Lock()
+		if p.conn == ws {
+			p.conn = nil
+		}
+		p.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+}
+
+func finalAssistantContent(m picoMessage) (string, bool) {
+	if m.Type != "message.create" && m.Type != "message.update" {
+		return "", false
+	}
+	kind, _ := m.Payload["kind"].(string)
+	if strings.EqualFold(kind, "thought") || strings.EqualFold(kind, "tool_calls") {
+		return "", false
+	}
+	if thought, _ := m.Payload["thought"].(bool); thought {
+		return "", false
+	}
+	if placeholder, _ := m.Payload["placeholder"].(bool); placeholder {
+		return "", false
+	}
+	content, _ := m.Payload["content"].(string)
+	if strings.TrimSpace(content) == "" {
+		return "", false
+	}
+	return content, true
+}
+
+func (p *picoClient) dispatch(m picoMessage) {
+	p.mu.Lock()
+	answer := p.answer
+	p.mu.Unlock()
+	if answer != nil {
+		select {
+		case answer <- m:
+		default:
+		}
+		return
+	}
+	if content, ok := finalAssistantContent(m); ok && p.onProactive != nil {
+		go p.onProactive(content)
+	}
+}
+
 // Ask sends one user message to PicoClaw and returns the final assistant text.
 // The gateway is configured without streaming; typing.stop marks completion.
 // A short idle fallback covers gateways that do not send typing events.
 func (p *picoClient) Ask(parent context.Context, text string) (string, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.askMu.Lock()
+	defer p.askMu.Unlock()
 
 	ctx, cancel := context.WithTimeout(parent, time.Duration(p.cfg.TimeoutSeconds)*time.Second)
 	defer cancel()
 
-	headers := http.Header{}
-	headers.Set("Authorization", "Bearer "+p.cfg.Token)
-	ws, _, err := websocket.Dial(ctx, p.cfg.URL, &websocket.DialOptions{HTTPHeader: headers})
-	if err != nil {
-		return "", fmt.Errorf("pico dial: %w", err)
+	p.mu.Lock()
+	ws := p.conn
+	answer := make(chan picoMessage, 32)
+	if ws != nil {
+		p.answer = answer
 	}
-	defer ws.CloseNow()
+	p.mu.Unlock()
+	if ws == nil {
+		return "", fmt.Errorf("pico gateway not connected")
+	}
+	defer func() {
+		p.mu.Lock()
+		if p.answer == answer {
+			p.answer = nil
+		}
+		p.mu.Unlock()
+	}()
 
 	request := map[string]any{
 		"type":    "message.send",
 		"id":      fmt.Sprintf("nezha-%d", time.Now().UnixNano()),
 		"payload": map[string]string{"content": text},
 	}
-	if err := wsjson.Write(ctx, ws, request); err != nil {
+	p.writeMu.Lock()
+	err := wsjson.Write(ctx, ws, request)
+	p.writeMu.Unlock()
+	if err != nil {
 		return "", fmt.Errorf("pico send: %w", err)
 	}
 
-	type result struct {
-		msg picoMessage
-		err error
-	}
-	msgs := make(chan result, 8)
-	go func() {
-		for {
-			var m picoMessage
-			if err := wsjson.Read(ctx, ws, &m); err != nil {
-				select {
-				case msgs <- result{err: err}:
-				case <-ctx.Done():
-				}
-				return
-			}
-			select {
-			case msgs <- result{msg: m}:
-			case <-ctx.Done():
-				return
-			}
-		}
-	}()
-
-	var answer string
+	var reply string
 	var idle *time.Timer
 	var idleC <-chan time.Time
 	defer func() {
@@ -127,46 +208,27 @@ func (p *picoClient) Ask(parent context.Context, text string) (string, error) {
 	for {
 		select {
 		case <-ctx.Done():
-			if answer != "" {
-				return answer, nil
+			if reply != "" {
+				return reply, nil
 			}
 			return "", ctx.Err()
 		case <-idleC:
-			if answer != "" {
-				return answer, nil
+			if reply != "" {
+				return reply, nil
 			}
-		case r := <-msgs:
-			if r.err != nil {
-				if answer != "" {
-					return answer, nil
-				}
-				return "", fmt.Errorf("pico read: %w", r.err)
-			}
-			m := r.msg
+		case m := <-answer:
 			switch m.Type {
 			case "error":
 				return "", fmt.Errorf("pico gateway error: %v", m.Payload["message"])
 			case "typing.stop":
-				if answer != "" {
-					return answer, nil
+				if reply != "" {
+					return reply, nil
 				}
-			case "message.create", "message.update":
-				kind, _ := m.Payload["kind"].(string)
-				if strings.EqualFold(kind, "thought") || strings.EqualFold(kind, "tool_calls") {
-					continue
+			default:
+				if content, ok := finalAssistantContent(m); ok {
+					reply = content
+					resetIdle()
 				}
-				if thought, _ := m.Payload["thought"].(bool); thought {
-					continue
-				}
-				if placeholder, _ := m.Payload["placeholder"].(bool); placeholder {
-					continue
-				}
-				content, _ := m.Payload["content"].(string)
-				if strings.TrimSpace(content) == "" {
-					continue
-				}
-				answer = content
-				resetIdle()
 			}
 		}
 	}

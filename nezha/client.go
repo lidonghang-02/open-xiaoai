@@ -298,7 +298,7 @@ func session(parent context.Context, address string, config *tls.Config, check, 
 				reply(r.ID, 2)
 				continue
 			}
-			if data.Turn != latest.Load() {
+			if data.Turn != latest.Load() && data.Turn != "proactive" {
 				reply(r.ID, 3)
 				continue
 			}

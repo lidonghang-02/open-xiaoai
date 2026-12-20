@@ -226,7 +226,23 @@ func main() {
 	log.SetFlags(0)
 	log.SetPrefix("OHA ")
 	log.SetOutput(statusOnly{})
-	fmt.Println("Open-XiaoAI offline paired WSS", *bind, 4399)
+	if pico != nil {
+		go pico.Run(context.Background(), func(reply string) {
+			reply = cleanSpeech(reply)
+			if strings.TrimSpace(reply) == "" {
+				return
+			}
+			switch speakerCommand("speak_text", "proactive", reply, 65000, false) {
+			case 0:
+				log.Print("TTS_OK")
+			case 3:
+				log.Print("TTS_SUPERSEDED")
+			default:
+				log.Print("TTS_FAILED")
+			}
+		})
+	}
+	fmt.Println("Open-XiaoAI paired WSS", *bind, 4399)
 	if err := startServer(context.Background(), app); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

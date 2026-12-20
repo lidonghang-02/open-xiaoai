@@ -59,17 +59,29 @@
 
 ## 实施状态与验收
 
-当前状态（2026-12-20）：
+当前状态（2026-12-20，哪吒实机）：
 
 - [x] 已在 `AGENT.md` 写入记忆使用与禁用凭据要求；
-- [x] 已初始化 `memory/MEMORY.md` 基础模板；
-- [x] 部分启动脚本已做简单日志轮转；
-- [ ] `MEMORY.md` 硬性大小检查、归档与精简脚本；
-- [ ] 定期去重合并任务；
-- [ ] 每日笔记 30–90 天归档任务；
-- [ ] 会话文件按时间/数量清理任务；
-- [ ] 所有日志定期轮转验证；
-- [ ] 备份目录、每日备份和恢复演练；
-- [ ] TF 卡同步与掉电恢复验证。
+- [x] 已初始化 `memory/MEMORY.md` 基础模板（当前 561 字节，权限 600）；
+- [x] `memory-maintain.sh` 实现 `MEMORY.md` 超过 8KB 时先备份、归档并保留最近约 4KB 精简版；
+- [x] `memory-maintain.sh` 实现每日笔记超过 60 天归档到 `memory/archive/daily/`；
+- [x] `memory-maintain.sh` 实现非当前会话按 30 天归档、最多保留 200 个会话，`nezha-main` 当前会话不清理；
+- [x] `memory-maintain.sh` 实现 `chat.log`、`pico.log` 超过 1MiB 截断轮转；音箱 `init.sh` 对 `client.log` 超过 256KB 定期轮转；
+- [x] 每日备份到 `/overlay/oh2p/backup/memory/daily/`，保留最近 7 天，并实测 `restore-memory.sh` 恢复成功；
+- [x] `nezha-maint` procd 服务每小时运行维护脚本；测试夹具下得到 `MAINT_OK`，当前会话与日志轮转均验证通过；
+- [x] 相关脚本已归档到仓库 `nezha/ops/`；
+- [ ] 语义级定期去重、合并同类记忆（需调用模型或人工确认冲突，尚待实现）；
+- [ ] TF 卡同步与掉电恢复验证（TF 卡未到位）。
 
 上述未完成项在正式部署前必须实现并记录测试结果；不得仅依赖 `AGENT.md` 的提示词约束。
+
+### 2026-12-20 维护夹具验证结果
+
+使用 `/tmp/maint-test` 隔离环境验证，不触碰生产记忆：
+
+- 101605 字节测试 `MEMORY.md` → 精简为 4206 字节，最近内容保留，完整副本归档到 `archive/MEMORY-*.md`；
+- 2024 年旧每日笔记 → 归档到 `archive/daily/202401/`；
+- 旧会话及测试会话 → 归档到 `backup/memory/sessions-archive/`，`nezha-main` 当前会话保留；
+- 1100000 字节 `chat.log`、`pico.log` → 轮转为 `.1`，活动日志截断为 0 字节；
+- 从每日备份恢复后 `MEMORY.md` 恢复为 101605 字节，内容 900 行全部核对存在；
+- 生产环境首次维护产生 `20261220-182355 MAINT_OK`，每日备份已生成。
