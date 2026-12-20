@@ -43,7 +43,7 @@ func checkStockTTS() error {
 	if err := os.Remove("fail"); err != nil {
 		return err
 	}
-	for _, text := range []string{"哪吒已连接。", "-测试 \"quoted\"\\path\n第二行", "--loop"} {
+	for _, text := range []string{"已连接。", "-测试 \"quoted\"\\path\n第二行", "--loop"} {
 		if err := os.Remove("played"); err != nil {
 			return err
 		}
@@ -83,6 +83,17 @@ func checkRecovery() error {
 		return fmt.Errorf("endpoint selection")
 	}
 	fmt.Println("PASS br-lan, local DNS and address restrictions")
+	for _, tc := range []struct{ in, want string }{
+		{"小爱同学，请连接测试", "请连接测试"},
+		{"小爱同学，打开客厅灯", "打开客厅灯"},
+		{"小爱同学，停止", "停止"},
+		{"小爱同学，   ", ""},
+	} {
+		if got := normalize(tc.in); got != tc.want {
+			return fmt.Errorf("instruction normalization %q: got %q want %q", tc.in, got, tc.want)
+		}
+	}
+	fmt.Println("PASS client forwards all non-empty final ASR text")
 	file, err := os.CreateTemp(".", "sample-*")
 	if err != nil {
 		return err
@@ -143,8 +154,11 @@ func checkTurns(ctx context.Context, receive func() (*connect.Request, error), f
 	const gap = 350 * time.Millisecond
 	time.Sleep(gap)
 	fmt.Fprintln(file, instruction("打开客厅灯", true))
-	fmt.Fprintln(file, instruction("问哪吒播报测试", false))
-	line := instruction("小爱同学，问哪吒，连接测试。", true)
+	if next(gap) != nil {
+		return fmt.Errorf("ordinary command was not left to native XiaoAI")
+	}
+	fmt.Fprintln(file, instruction("请连接测试", false))
+	line := instruction("小爱同学，请连接测试。", true)
 	cut := strings.Index(line, "哪") + 1
 	fmt.Fprint(file, line[:cut])
 	time.Sleep(gap)
@@ -158,17 +172,17 @@ func checkTurns(ctx context.Context, receive func() (*connect.Request, error), f
 		}
 		reply(split.ID, 0)
 		r := next(wait)
-		if r == nil || r.Command != "speak_text" || r.Payload == nil || !strings.Contains(string(*r.Payload), "哪吒已连接，语音测试成功。") {
+		if r == nil || r.Command != "speak_text" || r.Payload == nil || !strings.Contains(string(*r.Payload), "已连接，语音测试成功。") {
 			return fmt.Errorf("wrong connection reply")
 		}
 		reply(r.ID, 0)
-		fmt.Fprintln(file, instruction("问哪吒连接测试", true))
+		fmt.Fprintln(file, instruction("请连接测试", true))
 		if next(gap) != nil {
 			return fmt.Errorf("duplicate reply")
 		}
 		fmt.Println("PASS split line and dedup")
 	}
-	variant := strings.NewReplacer("SpeechRecognizer", "speechrecognizer", "RecognizeResult", "recognizeresult", "is_final", "isFinal").Replace(instruction("问哪吒，今天几号", true))
+	variant := strings.NewReplacer("SpeechRecognizer", "speechrecognizer", "RecognizeResult", "recognizeresult", "is_final", "isFinal").Replace(instruction("小爱同学，请今天几号。", true))
 	if err := json.NewEncoder(file).Encode(map[string]string{"NewLine": variant}); err != nil {
 		return err
 	}
@@ -189,14 +203,14 @@ func checkTurns(ctx context.Context, receive func() (*connect.Request, error), f
 	if split == nil {
 		return fmt.Errorf("incomplete split test")
 	}
-	fmt.Fprintln(file, instruction("问哪吒，播报测试", true))
+	fmt.Fprintln(file, instruction("请播报测试", true))
 	stop = next(wait)
 	if stop == nil || stop.Command != "stop_tts" {
 		return fmt.Errorf("missing stop")
 	}
 	reply(stop.ID, 0)
 	r = next(wait)
-	if r == nil || r.Command != "speak_text" || r.Payload == nil || !strings.Contains(string(*r.Payload), "这是哪吒的播报测试") {
+	if r == nil || r.Command != "speak_text" || r.Payload == nil || !strings.Contains(string(*r.Payload), "这是语音播报测试") {
 		return fmt.Errorf("wrong test reply")
 	}
 	reply(r.ID, 1)
@@ -217,8 +231,8 @@ func checkTurns(ctx context.Context, receive func() (*connect.Request, error), f
 	if _, err := file.Seek(0, 0); err != nil {
 		return err
 	}
-	fmt.Fprintln(file, strings.Repeat(" ", maxInstruction+1)+instruction("问哪吒旧指令", true))
-	fmt.Fprintln(file, instruction("问哪吒新指令", true))
+	fmt.Fprintln(file, strings.Repeat(" ", maxInstruction+1)+instruction("请旧指令", true))
+	fmt.Fprintln(file, instruction("请新指令", true))
 	stop = next(wait)
 	if stop == nil || stop.Command != "stop_tts" {
 		return fmt.Errorf("truncated file missed")
@@ -238,7 +252,7 @@ func checkTurns(ctx context.Context, receive func() (*connect.Request, error), f
 	}
 	defer nextFile.Close()
 	defer os.Remove(nextFile.Name())
-	fmt.Fprintln(nextFile, instruction("问哪吒旧回答", true))
+	fmt.Fprintln(nextFile, instruction("请旧回答", true))
 	if err := os.Rename(nextFile.Name(), file.Name()); err != nil {
 		return err
 	}
@@ -246,7 +260,7 @@ func checkTurns(ctx context.Context, receive func() (*connect.Request, error), f
 	if old == nil || old.Command != "stop_tts" {
 		return fmt.Errorf("missing first event after rotation")
 	}
-	fmt.Fprintln(nextFile, instruction("问哪吒连接测试", true))
+	fmt.Fprintln(nextFile, instruction("请连接测试", true))
 	time.Sleep(gap)
 	reply(old.ID, 0)
 	stop = next(wait)
@@ -255,7 +269,7 @@ func checkTurns(ctx context.Context, receive func() (*connect.Request, error), f
 	}
 	reply(stop.ID, 0)
 	r = next(wait)
-	if r == nil || r.Command != "speak_text" || r.Payload == nil || !strings.Contains(string(*r.Payload), "哪吒已连接，语音测试成功。") {
+	if r == nil || r.Command != "speak_text" || r.Payload == nil || !strings.Contains(string(*r.Payload), "已连接，语音测试成功。") {
 		return fmt.Errorf("latest turn lost")
 	}
 	reply(r.ID, 0)

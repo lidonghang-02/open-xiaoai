@@ -48,13 +48,13 @@ chmod 700 ubus miplayer tts_play.sh
 PATH="$PWD:$PATH" ./test-client-d1 -lab-stock-tts
 cat >events.jsonl <<'EVENTS'
 {"header":{"namespace":"SpeechRecognizer","name":"RecognizeResult"},"payload":{"is_final":true,"results":[{"text":"打开灯"}]}}
-{"header":{"namespace":"SpeechRecognizer","name":"RecognizeResult"},"payload":{"isFinal":true,"results":[{"text":"问哪吒连接测试"}]}}
-{"header":{"namespace":"SpeechRecognizer","name":"RecognizeResult"},"payload":{"is_final":false,"isFinal":true,"results":[{"text":"问哪吒中间结果"}]}}
-{"header":{"namespace":"SpeechRecognizer","name":"RecognizeResult"},"payload":{"isFinal":"true","results":[{"text":"问哪吒错误类型"}]}}
-{"header":{"namespace":"SpeechRecognizer","name":"RecognizeResult"},"payload":{"results":[{"text":"问哪吒未结束"}]}}
-{"header":{"namespace":"Other","name":"RecognizeResult"},"payload":{"is_final":true,"results":[{"text":"问哪吒错误事件"}]}}
+{"header":{"namespace":"SpeechRecognizer","name":"RecognizeResult"},"payload":{"isFinal":true,"results":[{"text":"请连接测试"}]}}
+{"header":{"namespace":"SpeechRecognizer","name":"RecognizeResult"},"payload":{"is_final":false,"isFinal":true,"results":[{"text":"请中间结果"}]}}
+{"header":{"namespace":"SpeechRecognizer","name":"RecognizeResult"},"payload":{"isFinal":"true","results":[{"text":"错误类型"}]}}
+{"header":{"namespace":"SpeechRecognizer","name":"RecognizeResult"},"payload":{"results":[{"text":"未结束"}]}}
+{"header":{"namespace":"Other","name":"RecognizeResult"},"payload":{"is_final":true,"results":[{"text":"错误事件"}]}}
 EVENTS
-test "$(./test-client-d1 -native-sample < events.jsonl)" = "lines=6 final=2 routed=1"
+test "$(./test-client-d1 -native-sample < events.jsonl)" = "lines=6 final=2 routed=2"
 echo '{"tts_helper":"/bin/sh"}' >native.json
 if ./test-client-d1 -native-check; then exit 1; fi
 echo '{"instruction_log":"WORKDIR/instruction.log"}' >native.json
@@ -64,7 +64,7 @@ observer=$!
 sleep 1
 cat events.jsonl >>instruction.log
 wait "$observer" || true
-grep '^lines=6 final=2 routed=1$' probe.log
+grep '^lines=6 final=2 routed=2$' probe.log
 if grep -q 'tts_executable=false' probe.log; then grep -q 'TTS helper unavailable' probe.log; fi
 rm native.json events.jsonl instruction.log probe.log
 echo 'PASS native ASR variants, routing, observer and helper restrictions'

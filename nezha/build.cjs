@@ -25,6 +25,7 @@ function overlay(file,edits){
 Replace[path.join(chat,'main.go')]=path.join(root,'server.go')
 Replace[path.join(chat,'nezha_guard.go')]=path.join(root,'guard.go')
 Replace[path.join(chat,'nezha_health.go')]=path.join(root,'health.go')
+Replace[path.join(chat,'pico.go')]=path.join(root,'pico.go')
 overlay('server.go',[
  [/admin := newAdminServer\(app\)[\s\S]*?mux.HandleFunc\("\/",/,`mux.HandleFunc("/",`],
  ['if !authorizeAppRequest(app, w, r) {','if r.URL.Path != "/" || r.Method != "GET" { http.NotFound(w,r); return }; if !authorizeAppRequest(app, w, r) {'],

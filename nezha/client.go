@@ -37,13 +37,9 @@ func normalize(s string) string {
 	s = strings.TrimSpace(s)
 	s = strings.TrimLeft(strings.TrimPrefix(s, "小爱同学"), " ，,：:")
 	s = strings.TrimRight(s, " 。！!？?")
-	if s == "停止" || s == "别说了" {
-		return s
-	}
-	if !strings.HasPrefix(s, "问哪吒") {
-		return ""
-	}
-	return "问哪吒" + strings.TrimLeft(strings.TrimPrefix(s, "问哪吒"), " ，,：:")
+	// Match upstream Open-XiaoAI: forward every non-empty final ASR result.
+	// Trigger and interrupt rules belong to the server configuration.
+	return s
 }
 func instruction(s string, final bool) string {
 	b, _ := json.Marshal(map[string]any{"header": map[string]string{"namespace": "SpeechRecognizer", "name": "RecognizeResult"}, "payload": map[string]any{"is_final": final, "results": []any{map[string]string{"text": s}}}})
@@ -53,11 +49,83 @@ func parse(line string) string {
 	return normalize(nativeText(line))
 }
 
+// Stop the native XiaoAI dialog/player before our TTS starts. Fixed local
+// commands, matching upstream Open-XiaoAI's stop/abort behavior; never accept
+// commands from the network. Restarting mico_aivs_lab needs a short settling
+// period: calling mibrain text_to_speech immediately returns invalid data.
+var nativeAbortAt atomic.Int64
+var nativeAbortedForTurn atomic.Bool
+
+func abortNativeResponse() bool {
+	if _, err := os.Stat("/usr/bin/mphelper"); err != nil {
+		return false
+	}
+	restarted := false
+	for _, argv := range [][]string{
+		{"/usr/bin/mphelper", "pause"},
+		{"/bin/ubus", "call", "mediaplayer", "player_stop", "{}"},
+		{"/etc/init.d/mico_aivs_lab", "restart"},
+	} {
+		info, err := os.Stat(argv[0])
+		if err != nil || info.IsDir() || info.Mode().Perm()&0111 == 0 {
+			continue
+		}
+		c, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		cmd := exec.CommandContext(c, argv[0], argv[1:]...)
+		_ = cmd.Run()
+		cancel()
+		if argv[0] == "/etc/init.d/mico_aivs_lab" {
+			restarted = true
+		}
+	}
+	nativeAbortAt.Store(time.Now().UnixNano())
+	return restarted
+}
+
+func wantsNativeAbort(payload *json.RawMessage) bool {
+	if payload == nil {
+		return false
+	}
+	var p struct {
+		AbortNative string `json:"abort_native"`
+	}
+	return json.Unmarshal(*payload, &p) == nil && p.AbortNative == "1"
+}
+
+// stop_tts with abort_native=1 is sent by our server at the start of an AI
+// turn. The client aborts the native cloud dialog there, so an LLM request can
+// run in parallel and native speech is not heard before our answer. speak_text
+// waits only for the remainder of the 3-second mibrain settling period.
+func prepareNativeSpeech(ctx context.Context) {
+	if _, err := os.Stat("/usr/bin/mphelper"); err != nil {
+		return
+	}
+	if !nativeAbortedForTurn.Swap(false) {
+		if !abortNativeResponse() {
+			return
+		}
+	}
+	last := nativeAbortAt.Load()
+	if last == 0 {
+		return
+	}
+	wait := 3*time.Second - time.Since(time.Unix(0, last))
+	if wait > 0 {
+		t := time.NewTimer(wait)
+		defer t.Stop()
+		select {
+		case <-ctx.Done():
+		case <-t.C:
+		}
+	}
+}
+
 // The helper path is fixed locally, never supplied over the network.
 func speak(ctx context.Context, helper, text string) int {
 	if text == "" || len(text) > 4096 || strings.ContainsRune(text, 0) {
 		return 2
 	}
+	prepareNativeSpeech(ctx)
 	stock := stockHelper(helper)
 	if stock {
 		text = stockArgument(text)
@@ -126,20 +194,13 @@ func audioPaths(lab bool) (string, string) {
 	return native.Log, native.TTS
 }
 
-// Continue watching during retry and TLS dialing. Never queue offline questions.
+// Upstream Open-XiaoAI does not inject an offline TTS response; native
+// XiaoAI keeps serving ordinary commands while the paired server is absent.
 func offlineNotice(parent context.Context, lab bool, last *time.Time) func() {
-	ctx, cancel := context.WithCancel(parent)
-	path, helper := audioPaths(lab)
-	stop := watchInstructions(ctx, path, func(line string) {
-		if !strings.HasPrefix(parse(line), "问哪吒") || time.Since(*last) < time.Minute {
-			return
-		}
-		*last = time.Now()
-		c, end := context.WithTimeout(ctx, 5*time.Second)
-		defer end()
-		fmt.Println("OFFLINE_NOTICE", speak(c, helper, "哪吒暂时离线，请稍后再试。"))
-	})
-	return func() { cancel(); stop() }
+	_ = parent
+	_ = lab
+	_ = last
+	return func() {}
 }
 func session(parent context.Context, address string, config *tls.Config, check, lab bool, online func()) error {
 	ctx, cancel := context.WithCancel(parent)
@@ -265,6 +326,11 @@ func session(parent context.Context, address string, config *tls.Config, check, 
 		switch r.Command {
 		case "stop_tts":
 			stopPlayback()
+			if wantsNativeAbort(r.Payload) {
+				if abortNativeResponse() {
+					nativeAbortedForTurn.Store(true)
+				}
+			}
 			reply(r.ID, 0)
 		case "speak_text":
 			var data struct{ Text string }
