@@ -99,7 +99,88 @@ func level(b []byte) float64 {
 	return 10 * math.Log10(max(1e-12, sum/float64(len(b)/2)))
 }
 
-func audio(card string, play, meter bool) error {
+// Goertzel power at one exact bin of a 100 ms PCM frame. Only aggregate
+// measurements leave the board; echo cancellation may suppress both tones.
+func binLevel(b []byte, rate, hz int) float64 {
+	k := 2 * math.Cos(2*math.Pi*float64(hz)/float64(rate))
+	a, z := 0.0, 0.0
+	for i := 0; i+1 < len(b); i += 2 {
+		x := float64(int16(binary.LittleEndian.Uint16(b[i:]))) / 32768
+		a, z = x+k*a-z, a
+	}
+	n := float64(len(b) / 2)
+	return 10 * math.Log10(max(1e-12, 2*(a*a+z*z-k*a*z)/(n*n)))
+}
+
+func playTone(ctx context.Context, dev string) error {
+	cmd := exec.CommandContext(ctx, "aplay", "-q", "-D", dev, "-t", "raw", "-f", "S16_LE", "-c", "2", "-r", "48000")
+	cmd.Stdin = bytes.NewReader(tone())
+	cmd.Stderr = os.Stderr
+	return cmd.Run()
+}
+
+func duplexCheck(ctx context.Context, card, dev string) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "arecord", "-q", "-D", dev, "-t", "raw", "-f", "S16_LE", "-c", "1", "-r", "16000", "-d", "4")
+	cmd.Stderr = os.Stderr
+	pipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err = cmd.Start(); err != nil {
+		return err
+	}
+	result := make(chan error, 1)
+	frame := make([]byte, 3200)
+	overlap := 0
+	base := [2]float64{-120, -120}
+	peak := base
+	active := -120.0
+	for i := 0; i < 40; i++ {
+		if _, err = io.ReadFull(pipe, frame); err != nil {
+			cancel()
+			cmd.Wait()
+			return err
+		}
+		if i == 9 {
+			go func() { result <- playTone(ctx, dev) }()
+		}
+		if i >= 10 && i < 30 {
+			state, _ := os.ReadFile(card + "/stream0")
+			if bytes.Count(state, []byte("Status: Running")) == 2 {
+				overlap++
+				active = max(active, level(frame))
+			}
+		}
+		for j, hz := range []int{440, 660} {
+			p := binLevel(frame, 16000, hz)
+			if i < 10 {
+				base[j] = max(base[j], p)
+			} else if i < 30 {
+				peak[j] = max(peak[j], p)
+			}
+		}
+	}
+	if err = cmd.Wait(); err != nil {
+		return err
+	}
+	if err = <-result; err != nil {
+		return err
+	}
+	fmt.Printf("frames=40 concurrent_samples=%d concurrent_max=%.1f dBFS\n", overlap, active)
+	fmt.Printf("440Hz before=%.1f during=%.1f; 660Hz before=%.1f during=%.1f dBFS\n", base[0], peak[0], base[1], peak[1])
+	if overlap == 0 {
+		return fmt.Errorf("no simultaneous USB streams observed")
+	}
+	if active <= -120 {
+		return fmt.Errorf("capture silent during playback")
+	}
+	fmt.Println("DUPLEX_IO_PASS")
+	return nil
+}
+
+func audio(card string, play, meter, duplex bool) error {
 	name := filepath.Base(card)
 	dev := "plughw:" + strings.TrimPrefix(name, "card") + ",0"
 	fmt.Println("OH2P", name)
@@ -115,11 +196,11 @@ func audio(card string, play, meter bool) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
+	if duplex {
+		return duplexCheck(ctx, card, dev)
+	}
 	if play {
-		cmd := exec.CommandContext(ctx, "aplay", "-q", "-D", dev, "-t", "raw", "-f", "S16_LE", "-c", "2", "-r", "48000")
-		cmd.Stdin = bytes.NewReader(tone())
-		cmd.Stderr = os.Stderr
-		if err := cmd.Run(); err != nil {
+		if err := playTone(ctx, dev); err != nil {
 			return err
 		}
 		fmt.Println("PLAYBACK_WRITE_OK")
@@ -156,6 +237,7 @@ func main() {
 	host := flag.String("renderer", "", "check speaker MediaRenderer advertisement")
 	play := flag.Bool("tone", false, "play two quiet tones")
 	meter := flag.Bool("meter", false, "six seconds of RMS only; no audio saved")
+	duplex := flag.Bool("duplex", false, "verify concurrent capture and playback, no audio saved")
 	check := flag.Bool("check", false, "board-side synthetic PCM and device-selection tests")
 	flag.Parse()
 	if *host != "" {
@@ -175,7 +257,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	if err = audio(card, *play, *meter); err != nil {
+	if err = audio(card, *play, *meter, *duplex); err != nil {
 		log.Fatal(err)
 	}
 }
@@ -200,6 +282,13 @@ func selfCheck() error {
 		}
 	}
 	b := tone()
+	mono := make([]byte, 3200)
+	for i := 0; i < 1600; i++ {
+		copy(mono[i*2:], b[(i+480)*12:][:2])
+	}
+	if binLevel(mono, 16000, 440) < -33 || binLevel(mono, 16000, 660) > -80 {
+		return fmt.Errorf("tone separation failed")
+	}
 	if len(b) != 192000 || level(b) < -36 || level(b) > -30 || level(b[64000:96000]) > -119 {
 		return fmt.Errorf("PCM check failed")
 	}
