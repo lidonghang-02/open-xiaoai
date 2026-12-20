@@ -56,9 +56,10 @@ const client=['client.go','check.go','tail.go','guard.go','health.go'].map(name=
 const build=(file,arch,source)=>run(['build','-trimpath','-buildvcs=false','-mod=readonly','-ldflags=-s -w','-o',path.join(out,file),...source],chat,{GOOS:'linux',GOARCH:arch,...(arch==='arm'?{GOARM:'7'}:{GORISCV64:'rva20u64'})})
 build('oh2p-client','arm',client)
 build('test-client','riscv64',client)
+build('oh2p-audio','riscv64',[path.join(root,'audio.go')])
 build('chat','riscv64',['-overlay',overlayFile,'.'])
 run(['run',path.join(root,'clock.go')],out)
-for(const name of ['oh2p-client','chat-d1','test-client-d1']){
+for(const name of ['oh2p-client','chat-d1','test-client-d1','oh2p-audio-d1']){
  const b=fs.readFileSync(path.join(out,name))
  if(b.readUInt16LE(18)!==(name==='oh2p-client'?40:243))throw Error('wrong architecture')
  console.log(name,b.length,require('node:crypto').createHash('sha256').update(b).digest('hex'))

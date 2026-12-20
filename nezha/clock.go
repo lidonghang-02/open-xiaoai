@@ -15,7 +15,7 @@ func must(err error) {
 	}
 }
 func main() {
-	for _, name := range []string{"chat", "test-client"} {
+	for _, name := range []string{"chat", "test-client", "oh2p-audio"} {
 		b, e := os.ReadFile(name)
 		must(e)
 		f, e := elf.Open(name)
