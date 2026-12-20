@@ -24,7 +24,7 @@ if [ "$(cat "$BK/.last-daily" 2>/dev/null || true)" != "$TODAY" ]; then
     printf '%s\n' "$TODAY" > "$BK/.last-daily"
     # keep the newest seven daily backup directories
     n=0
-    for old in $(ls -1dt "$BK/daily/"* 2>/dev/null); do
+    for old in $(ls -1d "$BK/daily/"* 2>/dev/null | sort -r); do
         n=$((n + 1))
         if [ "$n" -gt 7 ]; then rm -rf "$old"; fi
     done
