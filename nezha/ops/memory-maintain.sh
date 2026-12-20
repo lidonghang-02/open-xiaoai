@@ -48,6 +48,18 @@ if [ -f "$MEM" ]; then
         printf '%s MEMORY_MD_COMPACTED old=%s new=%s archive=%s\n' "$NOW" "$size" "$(wc -c < "$MEM")" "$arch"
     fi
     chmod 600 "$MEM" 2>/dev/null || true
+    # Exact duplicate content lines are removed while preserving headers and
+    # order; semantic merging still requires model/manual review.
+    tmp="$WS/memory/.MEMORY.dedupe.$$"
+    awk '/^[[:space:]]*#/ {print; next} NF && !seen[$0]++ {print} !NF {print}' "$MEM" > "$tmp"
+    if ! cmp -s "$MEM" "$tmp"; then
+        cp -p "$MEM" "$BK/pre-change-MEMORY-dedupe-$NOW.md"
+        chmod 600 "$tmp"
+        mv -f "$tmp" "$MEM"
+        printf '%s MEMORY_DEDUPED exact_duplicate_lines_removed\n' "$NOW"
+    else
+        rm -f "$tmp"
+    fi
 fi
 
 # 3) Archive daily notes older than 60 days (within the 30-90 day rule).
